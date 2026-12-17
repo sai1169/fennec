@@ -11,7 +11,7 @@
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-C9A461?style=flat-square" alt="MIT License" /></a>
   <img src="https://img.shields.io/badge/Platforms-macOS%20%7C%20Windows%20%7C%20Android%20%7C%20Web-181715?style=flat-square" alt="Platforms" />
-  <img src="https://img.shields.io/badge/Languages-English%20%2B%20Hindi%20%2B%20Telugu-E04F33?style=flat-square" alt="Multilingual" />
+  <img src="https://img.shields.io/badge/Languages-Multilingual%20(Tuned%3A%20EN%20%C2%B7%20HI%20%C2%B7%20TE)-E04F33?style=flat-square" alt="Multilingual" />
   <img src="https://img.shields.io/badge/Tests-32%20Vitest%20%2B%2014%20Rust-79B487?style=flat-square" alt="Tests Passing" />
   <a href="https://fennec-beta-sync-1213.web.app/"><img src="https://img.shields.io/badge/Live%20Web%20%26%20Downloads-fennec-C9A461?style=flat-square" alt="Live Website" /></a>
 </p>
@@ -29,7 +29,7 @@
 
 **Fennec** is a `$0/month`, local-first, cross-platform meeting recorder, diarized transcript engine, and low-latency voice typing suite built for **all-day IRL & online meetings** across **macOS, Windows, Android, and Web**.
 
-Unlike cloud-locked recorders, Fennec runs a **pure-Rust / native-Java real-time DSP & VAD frontend**, separates hardware audio channels (`My Microphone` vs. `Internal System Audio`), orchestrates **multilingual code-switching ASR & speaker diarization** (English + Hindi + Telugu) across a resilient multi-key inference pool, and indexes transcripts locally with **BM25 retrieval** for grounded Q&A and actionable meeting summaries—with zero required paid backend.
+Unlike cloud-locked recorders, Fennec runs a **pure-Rust / native-Java real-time DSP & VAD frontend**, separates hardware audio channels (`My Microphone` vs. `Internal System Audio`), orchestrates **multilingual code-switching ASR & speaker diarization** (capable of many languages via Gemini & Whisper, and currently tuned and benchmarked specifically for Indian languages like **English, Hindi, and Telugu**) across a resilient multi-key inference pool, and indexes transcripts locally with **BM25 retrieval** for grounded Q&A and actionable meeting summaries—with zero required paid backend.
 
 ---
 
@@ -44,6 +44,7 @@ Fennec combines classical real-time audio signal processing with modern multimod
 - **Zero-Idle Live WebSocket Gating (`LivePcmEmitter`):** Wraps 200 ms PCM16 frames with a 400 ms pre-roll ring buffer (preventing consonant clipping) and 2.6 s trailing silence (allowing server-side VAD to commit sentences cleanly) while burning **0 TPM** during dead air.
 
 ### 2. Multilingual Code-Switching ASR & Speaker Diarization (`packages/core/src/transcription/`)
+- **Multilingual by Design, Tuned for Indian Code-Switching:** Because Fennec builds on multimodal Gemini and Whisper models, it can transcribe **many languages out of the box**; right now, its prompt engineering, transliteration pipeline, and empirical benchmarks are specifically tuned for **Indian languages—English, Hindi (Hinglish), and Telugu (Tenglish)**—and can be easily extended to other language pairs in `prompts.ts`.
 - **Structured Multi-Speaker Diarization + Word-Level Timestamps (`geminiTranscribe.ts`):** Routes meeting chunks through `gemini-transcribe-1` (`/v1beta/interactions`) to extract speaker-attributed turns (`Speaker 1`, `Speaker 2`, …) and exact per-word start/end timestamps (`WordTiming[]`) for click-any-word audio playback and live word highlighting.
 - **Multi-Key, Multi-Model Quota Waterfall (`geminiKeyPool.ts`, `router.ts`):** Maintains per-`(apiKey, model)` health and cooldown buckets across a 6-model fallback chain (`gemini-transcribe-1` → `gemini-3.6-flash` → `gemini-4-hydrogen` → `gemini-3.1-flash-lite` → `gemini-3.5-flash-lite` → `gemini-3.8-flash`) with **503 storm fast-cascading** (skipping a degraded model across remaining keys after 2 failures), **2 parallel API key workers**, and Groq Whisper fallback.
 - **Model-Family Thinking Calibration (`gemini.ts`):** Dynamically configures `thinkingConfig` per model generation (omitted on `3.1/3.5-flash-lite` and `-transcribe*`, `thinkingLevel: "LOW"` on `3.6/3.8-flash` to avoid ~60 s default reasoning latency, `thinkingBudget: 0` on `2.5-*`).

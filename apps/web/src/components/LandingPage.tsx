@@ -223,7 +223,7 @@ function SimpleProductWalkthrough() {
                 Recording · 14:22
               </span>
               <span className="text-[12px] text-[var(--ink-secondary)]">
-                English · Hindi (Hinglish) · Telugu (Tenglish)
+                Multilingual · Best on English, Hindi &amp; Telugu
               </span>
             </div>
 
@@ -509,7 +509,7 @@ export function LandingPage({ onLaunchWebApp }: LandingPageProps) {
           <p className="animate-mask-wipe-delay-1 mx-auto mt-5 max-w-[590px] text-[16px] leading-relaxed text-[var(--ink-secondary)] sm:text-[17.5px]">
             Your open-source, private meeting recorder for{" "}
             <span className="text-[var(--ink-primary)]">online calls and real-life conversations</span>.
-            Fennec writes down who said what in English, Hindi, and Telugu, creates a short summary when you stop, and syncs both notes and audio between your phone and laptop.
+            Fennec supports many languages (currently tuned best for Indian languages like English, Hindi, and Telugu), writes down who said what, creates a short summary when you stop, and syncs both notes and audio between your phone and laptop.
           </p>
 
           {/* Primary CTAs */}
