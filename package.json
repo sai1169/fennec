@@ -1,0 +1,20 @@
+{
+  "name": "voicelog-monorepo",
+  "version": "0.1.0",
+  "private": true,
+  "workspaces": [
+    "packages/*",
+    "apps/web"
+  ],
+  "scripts": {
+    "dev:web": "npm run dev --workspace=@voicelog/web",
+    "dev:desktop": "cd apps/desktop && PATH=\"$HOME/.cargo/bin:$PATH\" ../../node_modules/.bin/tauri dev",
+    "build:core": "npm run build --workspace=@voicelog/core",
+    "build:web": "npm run build --workspace=@voicelog/web",
+    "build:desktop": "cd apps/desktop && PATH=\"$HOME/.cargo/bin:$PATH\" ../../node_modules/.bin/tauri build",
+    "build:desktop:windows": "cd apps/desktop && PATH=\"/opt/homebrew/opt/llvm/bin:$HOME/.cargo/bin:/opt/homebrew/bin:$PATH\" ../../node_modules/.bin/tauri build --runner cargo-xwin --target x86_64-pc-windows-msvc --config src-tauri/tauri.windows.conf.json",
+    "typecheck": "npm run typecheck --workspace=@voicelog/core && npm run typecheck --workspace=@voicelog/web",
+    "test": "npm run test --workspace=@voicelog/core",
+    "bench:trilingual": "npx --yes tsx scripts/bench-trilingual.ts"
+  }
+}

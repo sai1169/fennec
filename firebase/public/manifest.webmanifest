@@ -1,0 +1,10 @@
+{
+  "name": "fennec-beta — Continuous Recorder & Dictation",
+  "short_name": "fennec-beta",
+  "description": "Lightweight continuous audio recorder, meeting transcriber, and AI lifelog with offline queueing.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0b0d12",
+  "theme_color": "#0b0d12",
+  "icons": []
+}

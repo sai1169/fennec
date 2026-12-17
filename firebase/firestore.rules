@@ -1,0 +1,420 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model (VoiceLog — Firebase Spark Free Tier)
+// ===============================================================
+//
+// Strictly single-owner per authenticated Firebase Auth user (`users/{userId}`).
+// All audio transcription and AI calls happen client-side; API keys are stored
+// strictly locally on-device and are NEVER permitted in Firestore.
+// Epoch millisecond timestamps (numbers) are validated as positive bounded
+// numbers rather than `request.time` recency so offline-first recordings and
+// local-to-cloud sync continue working seamlessly after being offline.
+// Parent `users/{userId}` documents are intentionally not required to exist
+// because clients write directly to user-scoped subcollections.
+//
+// 1. Collection: users/{userId}/sessions/{sessionId}
+//    Document ID: sessionId (1..128 chars, no '/')
+//    Required fields (create & update):
+//      - id: string (1..128 chars, must equal sessionId, IMMUTABLE on update)
+//      - title: string (1..200 chars)
+//      - mode: string ('meeting' | 'lifelog' | 'dictation')
+//      - device: string ('macos' | 'windows' | 'android' | 'web')
+//      - status: string ('recording' | 'completed')
+//      - startedAt: number (int or float, > 0, <= 32503680000000, IMMUTABLE on update)
+//      - endedAt: number (int or float, > 0, <= 32503680000000) or null
+//      - durationSec: number (int or float, 0..864000)
+//      - segmentCount: number (int or float, 0..100000)
+//      - tags: list of strings (<= 20 items, <= 2000 total chars)
+//      - updatedAt: number (int or float, > 0, <= 32503680000000)
+//    Optional fields:
+//      - notes: string (0..20000 chars) - personal meeting notes ("My thoughts" tab) synced across devices
+//      - summary: map with required ['overview', 'keyPoints', 'actionItems', 'generatedAt']
+//                 and optional ['speakers', 'topics', 'decisions']:
+//          - overview: string (0..8000 chars)
+//          - keyPoints: list of strings (<= 50 items, <= 20000 total chars)
+//          - actionItems: list (<= 100 items)
+//          - speakers: list (optional, <= 40 items)
+//          - topics: list (optional, <= 40 items)
+//          - decisions: list of strings (optional, <= 50 items, <= 10000 total chars)
+//          - generatedAt: number (int or float, > 0, <= 32503680000000)
+//      - speakerMap: map<string, string> (<= 40 entries, keys/values <= 4000 total chars each)
+//      - speakerRoster: list (<= 40 items)
+//      - audioStored: bool
+//
+// 2. Collection: users/{userId}/segments/{segmentId}
+//    Document ID: segmentId (1..128 chars, no '/')
+//    Required fields (create & update):
+//      - id: string (1..128 chars, must equal segmentId, IMMUTABLE on update)
+//      - sessionId: string (1..128 chars, no '/', IMMUTABLE on update)
+//      - chunkIndex: number (int or float, 0..100000)
+//      - recordedAt: number (int or float, > 0, <= 32503680000000)
+//      - startOffsetSec: number (int or float, 0..864000)
+//      - endOffsetSec: number (int or float, 0..864000, >= startOffsetSec)
+//      - speaker: string ('me' | 'others' | 'mixed')
+//      - text: string (0..20000 chars)
+//      - provider: string ('gemini' | 'groq' | 'local_whisper')
+//      - scriptMode: string ('romanized' | 'translate_en' | 'native')
+//      - createdAt: number (int or float, > 0, <= 32503680000000, IMMUTABLE on update)
+//    Optional fields:
+//      - speakerLabel: string (0..80 chars)
+//      - words: list (<= 400 items) - compact word-level timing entries { w, s, e } from gemini-transcribe-1
+//
+// 3. Collection: users/{userId}/settings/{docId}
+//    Document ID: ONLY 'preferences' allowed
+//    Allowed fields ONLY (strictly non-secret; NO API key fields allowed):
+//      - scriptMode: string ('romanized' | 'translate_en' | 'native')
+//      - chunkDurationSec: number (int or float, 1..3600)
+//      - primaryProvider: string ('gemini' | 'groq' | 'local_whisper')
+//      - enableGroqFallback: bool
+//      - enableLocalWhisperFallback: bool
+//      - dictationCleanupWithGemini: bool
+//      - autoDeleteAudioAfterTranscribe: bool
+//      - keepMeetingAudio: bool
+//      - autoSummarizeMeetings: bool
+//      - autoExportMarkdownDir: string (0..1024 chars)
+//      - recordShortcut: string (0..100 chars)
+//      - dictationShortcut: string (0..100 chars)
+//      - customVocabulary: list of strings (<= 200 items, <= 20000 total chars)
+//      - updatedAt: number (int or float, > 0, <= 32503680000000)
+//
+// 4. Collection: users/{userId}/audioChunks/{chunkId}
+//    Document ID: chunkId (1..128 chars, no '/')
+//    Required & ONLY allowed fields (create & update):
+//      - id: string (1..128 chars, no '/', must equal chunkId, IMMUTABLE on update)
+//      - sessionId: string (1..128 chars, no '/', IMMUTABLE on update)
+//      - chunkIndex: number (int or float, 0..100000)
+//      - channel: string ('me' | 'others' | 'mixed')
+//      - startOffsetSec: number (int or float, 0..864000)
+//      - endOffsetSec: number (int or float, 0..864000, >= startOffsetSec)
+//      - mimeType: string ('audio/mp4' | 'audio/wav' | 'audio/webm' | 'audio/ogg' | 'audio/mpeg')
+//      - audioBase64: string (1..920000 chars, fits safely under Firestore 1 MiB doc cap)
+//      - sizeBytes: number (int or float, 1..700000)
+//      - createdAt: number (int or float, > 0, <= 32503680000000, IMMUTABLE on update)
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    // Check if the caller is authenticated via Firebase Auth
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Check if the authenticated caller owns the path-scoped userId
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    // Validate that all required keys exist on a map/document
+    function hasRequiredFields(data, fields) {
+      return data.keys().hasAll(fields);
+    }
+
+    // Validate that a map/document contains no unexpected keys
+    function hasOnlyAllowedFields(data, fields) {
+      return data.keys().hasOnly(fields);
+    }
+
+    // Validate that immutable document fields have not been added, removed, or changed on update
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    // Strict numeric type check (int or float)
+    function isNumber(val) {
+      return val is int || val is float;
+    }
+
+    // Positive bounded epoch millisecond timestamp (> 0 and <= year 3000; rejects NaN/Infinity)
+    function isPositiveEpoch(val) {
+      return isNumber(val) && val > 0 && val <= 32503680000000;
+    }
+
+    // Bounded numeric range check (rejects NaN/Infinity)
+    function isNumberInRange(val, minVal, maxVal) {
+      return isNumber(val) && val >= minVal && val <= maxVal;
+    }
+
+    // Bounded string length check
+    function isValidString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    // Document ID identifier check (1..128 chars, no path separator)
+    function isValidDocId(val) {
+      return isValidString(val, 1, 128) && val.matches('^[^/]+$');
+    }
+
+    // Bounded list of strings (enforces max element count, string-only via join, and total character budget)
+    function isValidStringList(val, maxItems, maxTotalChars) {
+      return val is list &&
+        val.size() <= maxItems &&
+        (val.size() == 0 || val.join('').size() <= maxTotalChars);
+    }
+
+    // Bounded string-to-string speaker map (e.g. {"Speaker 1": "Rahul"})
+    function isValidSpeakerMap(val) {
+      return val is map &&
+        val.size() <= 40 &&
+        isValidStringList(val.keys(), 40, 4000) &&
+        isValidStringList(val.values(), 40, 4000);
+    }
+
+    // ===============================================================
+    // Domain Validators (Called in BOTH create and update rules)
+    // ===============================================================
+
+    function isValidSummary(summary) {
+      let requiredFields = ['overview', 'keyPoints', 'actionItems', 'generatedAt'];
+      let allowedFields = [
+        'overview',
+        'keyPoints',
+        'actionItems',
+        'generatedAt',
+        'speakers',
+        'topics',
+        'decisions'
+      ];
+      return summary is map &&
+        hasRequiredFields(summary, requiredFields) &&
+        hasOnlyAllowedFields(summary, allowedFields) &&
+        isValidString(summary.overview, 0, 8000) &&
+        isValidStringList(summary.keyPoints, 50, 20000) &&
+        summary.actionItems is list && summary.actionItems.size() <= 100 &&
+        (!('speakers' in summary) || (summary.speakers is list && summary.speakers.size() <= 40)) &&
+        (!('topics' in summary) || (summary.topics is list && summary.topics.size() <= 40)) &&
+        (!('decisions' in summary) || isValidStringList(summary.decisions, 50, 10000)) &&
+        isPositiveEpoch(summary.generatedAt);
+    }
+
+    function isValidSession(data, sessionId) {
+      let requiredFields = [
+        'id',
+        'title',
+        'mode',
+        'device',
+        'status',
+        'startedAt',
+        'endedAt',
+        'durationSec',
+        'segmentCount',
+        'tags',
+        'updatedAt'
+      ];
+      let allowedFields = [
+        'id',
+        'title',
+        'mode',
+        'device',
+        'status',
+        'startedAt',
+        'endedAt',
+        'durationSec',
+        'segmentCount',
+        'tags',
+        'updatedAt',
+        'notes',
+        'summary',
+        'speakerMap',
+        'speakerRoster',
+        'audioStored'
+      ];
+      return hasRequiredFields(data, requiredFields) &&
+        hasOnlyAllowedFields(data, allowedFields) &&
+        isValidDocId(data.id) &&
+        data.id == sessionId &&
+        isValidString(data.title, 1, 200) &&
+        data.mode is string && data.mode in ['meeting', 'lifelog', 'dictation'] &&
+        data.device is string && data.device in ['macos', 'windows', 'android', 'web'] &&
+        data.status is string && data.status in ['recording', 'completed'] &&
+        isPositiveEpoch(data.startedAt) &&
+        (data.endedAt == null || isPositiveEpoch(data.endedAt)) &&
+        isNumberInRange(data.durationSec, 0, 864000) &&
+        isNumberInRange(data.segmentCount, 0, 100000) &&
+        isValidStringList(data.tags, 20, 2000) &&
+        isPositiveEpoch(data.updatedAt) &&
+        (!('notes' in data) || isValidString(data.notes, 0, 20000)) &&
+        (!('summary' in data) || isValidSummary(data.summary)) &&
+        (!('speakerMap' in data) || isValidSpeakerMap(data.speakerMap)) &&
+        (!('speakerRoster' in data) || (data.speakerRoster is list && data.speakerRoster.size() <= 40)) &&
+        (!('audioStored' in data) || data.audioStored is bool);
+    }
+
+    function isValidSegment(data, segmentId) {
+      let requiredFields = [
+        'id',
+        'sessionId',
+        'chunkIndex',
+        'recordedAt',
+        'startOffsetSec',
+        'endOffsetSec',
+        'speaker',
+        'text',
+        'provider',
+        'scriptMode',
+        'createdAt'
+      ];
+      let allowedFields = [
+        'id',
+        'sessionId',
+        'chunkIndex',
+        'recordedAt',
+        'startOffsetSec',
+        'endOffsetSec',
+        'speaker',
+        'speakerLabel',
+        'text',
+        'words',
+        'provider',
+        'scriptMode',
+        'createdAt'
+      ];
+      return hasRequiredFields(data, requiredFields) &&
+        hasOnlyAllowedFields(data, allowedFields) &&
+        isValidDocId(data.id) &&
+        data.id == segmentId &&
+        isValidDocId(data.sessionId) &&
+        isNumberInRange(data.chunkIndex, 0, 100000) &&
+        isPositiveEpoch(data.recordedAt) &&
+        isNumberInRange(data.startOffsetSec, 0, 864000) &&
+        isNumberInRange(data.endOffsetSec, 0, 864000) &&
+        data.endOffsetSec >= data.startOffsetSec &&
+        data.speaker is string && data.speaker in ['me', 'others', 'mixed'] &&
+        (!('speakerLabel' in data) || isValidString(data.speakerLabel, 0, 80)) &&
+        isValidString(data.text, 0, 20000) &&
+        (!('words' in data) || (data.words is list && data.words.size() <= 400)) &&
+        data.provider is string && data.provider in ['gemini', 'groq', 'local_whisper'] &&
+        data.scriptMode is string && data.scriptMode in ['romanized', 'translate_en', 'native'] &&
+        isPositiveEpoch(data.createdAt);
+    }
+
+    function isValidPreferences(data) {
+      let allowedFields = [
+        'scriptMode',
+        'chunkDurationSec',
+        'primaryProvider',
+        'enableGroqFallback',
+        'enableLocalWhisperFallback',
+        'dictationCleanupWithGemini',
+        'autoDeleteAudioAfterTranscribe',
+        'keepMeetingAudio',
+        'autoSummarizeMeetings',
+        'autoExportMarkdownDir',
+        'recordShortcut',
+        'dictationShortcut',
+        'customVocabulary',
+        'updatedAt'
+      ];
+      return data.keys().size() > 0 &&
+        hasOnlyAllowedFields(data, allowedFields) &&
+        (!('scriptMode' in data) || (data.scriptMode is string && data.scriptMode in ['romanized', 'translate_en', 'native'])) &&
+        (!('chunkDurationSec' in data) || isNumberInRange(data.chunkDurationSec, 1, 3600)) &&
+        (!('primaryProvider' in data) || (data.primaryProvider is string && data.primaryProvider in ['gemini', 'groq', 'local_whisper'])) &&
+        (!('enableGroqFallback' in data) || data.enableGroqFallback is bool) &&
+        (!('enableLocalWhisperFallback' in data) || data.enableLocalWhisperFallback is bool) &&
+        (!('dictationCleanupWithGemini' in data) || data.dictationCleanupWithGemini is bool) &&
+        (!('autoDeleteAudioAfterTranscribe' in data) || data.autoDeleteAudioAfterTranscribe is bool) &&
+        (!('keepMeetingAudio' in data) || data.keepMeetingAudio is bool) &&
+        (!('autoSummarizeMeetings' in data) || data.autoSummarizeMeetings is bool) &&
+        (!('autoExportMarkdownDir' in data) || isValidString(data.autoExportMarkdownDir, 0, 1024)) &&
+        (!('recordShortcut' in data) || isValidString(data.recordShortcut, 0, 100)) &&
+        (!('dictationShortcut' in data) || isValidString(data.dictationShortcut, 0, 100)) &&
+        (!('customVocabulary' in data) || isValidStringList(data.customVocabulary, 200, 20000)) &&
+        (!('updatedAt' in data) || isPositiveEpoch(data.updatedAt));
+    }
+
+    function isValidAudioChunk(data, chunkId) {
+      let requiredFields = [
+        'id',
+        'sessionId',
+        'chunkIndex',
+        'channel',
+        'startOffsetSec',
+        'endOffsetSec',
+        'mimeType',
+        'audioBase64',
+        'sizeBytes',
+        'createdAt'
+      ];
+      return hasRequiredFields(data, requiredFields) &&
+        hasOnlyAllowedFields(data, requiredFields) &&
+        isValidDocId(data.id) &&
+        data.id == chunkId &&
+        isValidDocId(data.sessionId) &&
+        isNumberInRange(data.chunkIndex, 0, 100000) &&
+        data.channel is string && data.channel in ['me', 'others', 'mixed'] &&
+        isNumberInRange(data.startOffsetSec, 0, 864000) &&
+        isNumberInRange(data.endOffsetSec, 0, 864000) &&
+        data.endOffsetSec >= data.startOffsetSec &&
+        data.mimeType is string && data.mimeType in ['audio/mp4', 'audio/wav', 'audio/webm', 'audio/ogg', 'audio/mpeg'] &&
+        isValidString(data.audioBase64, 1, 920000) &&
+        isNumberInRange(data.sizeBytes, 1, 700000) &&
+        isPositiveEpoch(data.createdAt);
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    match /users/{userId} {
+      // Recording sessions owned strictly by userId
+      match /sessions/{sessionId} {
+        allow read: if isOwner(userId);
+        allow create: if isOwner(userId) &&
+          isValidSession(request.resource.data, sessionId);
+        allow update: if isOwner(userId) &&
+          isValidSession(request.resource.data, sessionId) &&
+          areImmutableFieldsUnchanged(['id', 'startedAt']);
+        allow delete: if isOwner(userId);
+      }
+
+      // Transcript segments owned strictly by userId
+      match /segments/{segmentId} {
+        allow read: if isOwner(userId);
+        allow create: if isOwner(userId) &&
+          isValidSegment(request.resource.data, segmentId);
+        allow update: if isOwner(userId) &&
+          isValidSegment(request.resource.data, segmentId) &&
+          areImmutableFieldsUnchanged(['id', 'sessionId', 'createdAt']);
+        allow delete: if isOwner(userId);
+      }
+
+      // Non-secret user preferences (strictly docId == 'preferences', no API keys)
+      match /settings/{docId} {
+        allow read: if isOwner(userId) && docId == 'preferences';
+        allow create: if isOwner(userId) &&
+          docId == 'preferences' &&
+          isValidPreferences(request.resource.data);
+        allow update: if isOwner(userId) &&
+          docId == 'preferences' &&
+          isValidPreferences(request.resource.data);
+        allow delete: if isOwner(userId) && docId == 'preferences';
+      }
+
+      // Compressed meeting audio chunks for Spark-tier cross-device sync, owned strictly by userId
+      match /audioChunks/{chunkId} {
+        allow read: if isOwner(userId);
+        allow create: if isOwner(userId) &&
+          isValidAudioChunk(request.resource.data, chunkId);
+        allow update: if isOwner(userId) &&
+          isValidAudioChunk(request.resource.data, chunkId) &&
+          areImmutableFieldsUnchanged(['id', 'sessionId', 'createdAt']);
+        allow delete: if isOwner(userId);
+      }
+    }
+
+    // ===============================================================
+    // Default Deny All Other Paths
+    // ===============================================================
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

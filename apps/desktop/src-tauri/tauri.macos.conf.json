@@ -1,0 +1,11 @@
+{
+  "bundle": {
+    "targets": ["app", "dmg"],
+    "resources": {
+      "bin/voicelog-sysaudio-tap": "voicelog-sysaudio-tap"
+    },
+    "macOS": {
+      "minimumSystemVersion": "14.2"
+    }
+  }
+}

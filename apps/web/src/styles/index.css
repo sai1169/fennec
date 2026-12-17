@@ -1,0 +1,592 @@
+@import "tailwindcss";
+
+/* ============================================================================
+   Fennec Design System — Warm Analog Obsidian & Editorial Studio
+   Single source of truth for palette, type, surface rules & motion
+   ============================================================================ */
+:root {
+  color-scheme: dark;
+
+  /* Surfaces */
+  --bg-ground: #0d0c0b;
+  --bg-rail: #131210;
+  --bg-surface: #181715;
+  --bg-dock: rgba(20, 19, 17, 0.9);
+
+  /* Ink (WCAG-AA high legibility on mobile & desktop screens) */
+  --ink-primary: #f6f3ed;
+  --ink-body: #e7e2d8;
+  --ink-secondary: #c4beb2;
+  --ink-muted: #9b958b;
+
+  /* Hairlines */
+  --hairline: rgba(244, 238, 225, 0.11);
+  --hairline-strong: rgba(244, 238, 225, 0.21);
+
+  /* Singular hardware accents (restrained) */
+  --accent-record: #e04f33;
+  --accent-record-soft: rgba(224, 79, 51, 0.14);
+  --accent-brass: #c9a461;
+  --accent-brass-soft: rgba(201, 164, 97, 0.12);
+  --speaker-others: #8ea5b5;
+
+  /* Typography */
+  --font-editorial: "Newsreader", Georgia, "Times New Roman", serif;
+  --font-sans: "Instrument Sans", -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, monospace;
+
+  /* Motion (20 UX & Animation Principles — strictly GPU-composited transform/opacity!) */
+  --ease-expo: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-spring: cubic-bezier(0.22, 1.32, 0.36, 1);
+  --ease-windup: cubic-bezier(0.36, 0, 0.66, -0.56);
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    background-color: var(--bg-ground);
+    color: var(--ink-primary);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  html[data-density="compact"] {
+    font-size: 14.5px;
+  }
+
+  html.pill-window,
+  html.pill-window body,
+  html.pill-window #root {
+    background: transparent !important;
+    background-color: transparent !important;
+    overflow: hidden !important;
+  }
+
+  ::selection {
+    background: rgba(224, 79, 51, 0.28);
+    color: #fffaf3;
+  }
+
+  button,
+  input,
+  textarea,
+  select {
+    font-family: inherit;
+  }
+
+  /* Quiet hairline scrollbars */
+  ::-webkit-scrollbar {
+    width: 5px;
+    height: 5px;
+  }
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: rgba(244, 238, 225, 0.1);
+    border-radius: 999px;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: rgba(244, 238, 225, 0.22);
+  }
+}
+
+.font-editorial {
+  font-family: var(--font-editorial);
+  font-optical-sizing: auto;
+}
+
+.font-mono-tech {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Removed full-screen SVG feTurbulence .analog-grain (major macOS WKWebView GPU bottleneck);
+   kept as a zero-cost empty class for backwards safety. */
+.analog-grain {
+  display: none;
+}
+
+/* Machined 3D tactile dock surface — zero backdrop-filter lag in macOS WKWebView */
+.hardware-dock {
+  background: linear-gradient(180deg, rgba(28, 26, 24, 0.98) 0%, rgba(17, 16, 14, 0.99) 100%);
+  border: 1px solid rgba(244, 238, 225, 0.13);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 250, 240, 0.1),
+    0 18px 44px -12px rgba(0, 0, 0, 0.85),
+    0 4px 12px rgba(0, 0, 0, 0.55);
+  contain: layout style paint;
+}
+
+/* Universal tactile button micro-physics: squash & stretch on press, snappy spring follow-through */
+.btn-tactile {
+  transition:
+    transform 160ms var(--ease-spring),
+    background-color 140ms ease,
+    border-color 140ms ease,
+    color 140ms ease,
+    opacity 140ms ease;
+  will-change: transform;
+}
+
+.btn-tactile:active:not(:disabled) {
+  transform: scale(0.955, 0.975);
+}
+
+/* Tactile anodized record button — anticipation lift + physical press squash */
+.record-trigger {
+  background: linear-gradient(180deg, #2a2824 0%, #181715 100%);
+  border: 1px solid rgba(244, 238, 225, 0.16);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 250, 240, 0.12),
+    0 3px 8px rgba(0, 0, 0, 0.65);
+  transition:
+    transform 170ms var(--ease-spring),
+    border-color 160ms ease;
+  will-change: transform;
+}
+
+.record-trigger:hover {
+  transform: scale(1.045);
+  border-color: rgba(244, 238, 225, 0.3);
+}
+
+.record-trigger:active {
+  transform: scale(0.92, 0.95);
+}
+
+@keyframes rec-breathe {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.88);
+  }
+}
+
+.animate-rec-led {
+  animation: rec-breathe 1.5s ease-in-out infinite;
+}
+
+/* Squash & stretch voice equalizer bars */
+@keyframes pill-bar {
+  0%,
+  100% {
+    transform: scaleY(0.35) scaleX(1.16);
+  }
+  50% {
+    transform: scaleY(1.12) scaleX(0.9);
+  }
+}
+
+.animate-pill-bar {
+  animation: pill-bar 0.62s ease-in-out infinite;
+  will-change: transform;
+}
+
+/* ============================================================================
+   20 UX & Animation Principles Motion System (GPU-composited, 60fps WKWebView)
+   Pose-to-pose, arc entrance, spring follow-through, exaggerated feedback
+   ============================================================================ */
+@keyframes view-enter {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 7px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes arc-pop-in {
+  0% {
+    opacity: 0;
+    transform: translate3d(10px, 6px, 0) scale(0.9);
+  }
+  70% {
+    opacity: 1;
+    transform: translate3d(-1px, -1px, 0) scale(1.02);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes check-pop {
+  0% {
+    transform: scale(0.55);
+  }
+  65% {
+    transform: scale(1.24);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+@keyframes nudge-shake {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 0);
+  }
+  25% {
+    transform: translate3d(-4px, 0, 0);
+  }
+  55% {
+    transform: translate3d(3px, 0, 0);
+  }
+  80% {
+    transform: translate3d(-1.5px, 0, 0);
+  }
+}
+
+@keyframes backdrop-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes dialog-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 10px, 0) scale(0.965);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes toast-in {
+  0% {
+    opacity: 0;
+    transform: translate3d(8px, -8px, 0) scale(0.95);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes disclosure-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, -4px, 0) scale(0.99);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes rec-halo {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 rgba(224, 79, 51, 0.36);
+  }
+  50% {
+    box-shadow: 0 0 0 6px rgba(224, 79, 51, 0);
+  }
+}
+
+.animate-view-enter {
+  animation: view-enter 190ms var(--ease-expo) both;
+}
+
+.animate-arc-pop {
+  animation: arc-pop-in 210ms var(--ease-spring) both;
+}
+
+.animate-check-pop {
+  animation: check-pop 230ms var(--ease-spring) both;
+}
+
+.animate-nudge-shake {
+  animation: nudge-shake 260ms ease-out both;
+}
+
+.animate-stagger-1 {
+  animation: view-enter 200ms var(--ease-expo) 15ms both;
+}
+
+.animate-stagger-2 {
+  animation: view-enter 220ms var(--ease-expo) 45ms both;
+}
+
+.animate-stagger-3 {
+  animation: view-enter 240ms var(--ease-expo) 75ms both;
+}
+
+.animate-backdrop-in {
+  animation: backdrop-in 130ms ease-out both;
+}
+
+.animate-dialog-in {
+  animation: dialog-in 190ms var(--ease-spring) both;
+}
+
+.animate-toast-in {
+  animation: toast-in 200ms var(--ease-spring) both;
+}
+
+.animate-disclosure-in {
+  animation: disclosure-in 160ms var(--ease-expo) both;
+}
+
+.animate-rec-halo {
+  animation: rec-halo 2.2s ease-in-out infinite;
+}
+
+/* Tactile machined 3D card hover — specular top edge + snappy GPU micro-lift */
+.surface-card {
+  box-shadow: inset 0 1px 0 rgba(255, 250, 240, 0.07);
+  transition:
+    transform 190ms var(--ease-spring),
+    border-color 180ms ease,
+    background-color 180ms ease;
+}
+
+.surface-card:hover {
+  transform: translate3d(0, -1.5px, 0);
+  border-color: rgba(244, 238, 225, 0.22);
+}
+
+/* ============================================================================
+   10 High-Craft Transitions (Skeleton Handoff, Progress Sweep, Origin Menu, Liquid Heart)
+   ============================================================================ */
+@keyframes skeleton-glide {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}
+
+.skeleton-shimmer {
+  background: linear-gradient(
+    90deg,
+    rgba(244, 238, 225, 0.04) 25%,
+    rgba(244, 238, 225, 0.11) 50%,
+    rgba(244, 238, 225, 0.04) 75%
+  );
+  background-size: 200% 100%;
+  animation: skeleton-glide 1.35s ease-in-out infinite;
+}
+
+@keyframes progress-sweep {
+  0% {
+    transform: translate3d(-120%, 0, 0);
+  }
+  100% {
+    transform: translate3d(260%, 0, 0);
+  }
+}
+
+.animate-progress-sweep {
+  animation: progress-sweep 1.05s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+@keyframes origin-menu-in {
+  0% {
+    opacity: 0;
+    transform: scale(0.86);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.animate-origin-menu {
+  animation: origin-menu-in 175ms var(--ease-spring) both;
+}
+
+@keyframes heart-bounce {
+  0% {
+    transform: scale(0.6);
+  }
+  45% {
+    transform: scale(1.34, 0.86);
+  }
+  75% {
+    transform: scale(0.92, 1.12);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+.animate-heart-bounce {
+  animation: heart-bounce 360ms var(--ease-spring) both;
+}
+
+@keyframes liquid-ring {
+  0% {
+    opacity: 0.75;
+    transform: scale(0.5);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.75);
+  }
+}
+
+.animate-liquid-ring {
+  animation: liquid-ring 440ms var(--ease-expo) both;
+}
+
+@keyframes liquid-drop {
+  0% {
+    opacity: 1;
+    transform: rotate(var(--drop-angle)) translate3d(0, -4px, 0) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: rotate(var(--drop-angle)) translate3d(0, -18px, 0) scale(0.2);
+  }
+}
+
+.animate-liquid-drop {
+  animation: liquid-drop 460ms var(--ease-expo) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-view-enter,
+  .animate-arc-pop,
+  .animate-check-pop,
+  .animate-nudge-shake,
+  .animate-stagger-1,
+  .animate-stagger-2,
+  .animate-stagger-3,
+  .animate-dialog-in,
+  .animate-toast-in,
+  .animate-disclosure-in,
+  .animate-origin-menu,
+  .animate-heart-bounce,
+  .animate-liquid-ring,
+  .animate-liquid-drop,
+  .animate-progress-sweep,
+  .skeleton-shimmer {
+    animation: none !important;
+  }
+}
+
+/* Brand Film Mask-Wipe Reveal (negative vertical inset preserves descenders — Brand Film §3 & §6) */
+@keyframes mask-wipe-up {
+  from {
+    clip-path: inset(100% 0 -0.35em 0);
+    transform: translateY(14px);
+    opacity: 0.01;
+  }
+  to {
+    clip-path: inset(-0.35em 0 -0.35em 0);
+    transform: translateY(0);
+    opacity: 1;
+  }
+}
+
+@keyframes subtle-glint {
+  0% {
+    transform: translateX(-120%) skewX(-18deg);
+    opacity: 0;
+  }
+  20% {
+    opacity: 0.35;
+  }
+  100% {
+    transform: translateX(220%) skewX(-18deg);
+    opacity: 0;
+  }
+}
+
+.animate-mask-wipe {
+  animation: mask-wipe-up 820ms var(--ease-expo) both;
+}
+
+.animate-mask-wipe-delay-1 {
+  animation: mask-wipe-up 860ms var(--ease-expo) 120ms both;
+}
+
+.animate-mask-wipe-delay-2 {
+  animation: mask-wipe-up 880ms var(--ease-expo) 230ms both;
+}
+
+.landing-vignette {
+  background: radial-gradient(
+    ellipse 80% 60% at 50% 15%,
+    rgba(217, 155, 82, 0.075) 0%,
+    rgba(13, 12, 11, 0) 60%,
+    rgba(0, 0, 0, 0.55) 100%
+  );
+}
+
+.brand-gold-text {
+  background: linear-gradient(180deg, #f7e6c4 0%, #d99b52 54%, #b57c3a 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+.glint-sweep::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: 40%;
+  background: linear-gradient(90deg, transparent, rgba(255, 245, 224, 0.45), transparent);
+  animation: subtle-glint 1.3s var(--ease-expo) 0.95s 1 both;
+  pointer-events: none;
+}
+
+@keyframes logo-underlay-breathe {
+  0%,
+  100% {
+    transform: scale(1);
+    opacity: 0.055;
+  }
+  50% {
+    transform: scale(1.035);
+    opacity: 0.08;
+  }
+}
+
+.animate-logo-underlay {
+  animation: logo-underlay-breathe 14s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-rec-led,
+  .animate-pill-bar,
+  .animate-view-enter,
+  .animate-stagger-1,
+  .animate-stagger-2,
+  .animate-stagger-3,
+  .animate-backdrop-in,
+  .animate-dialog-in,
+  .animate-toast-in,
+  .animate-disclosure-in,
+  .animate-rec-halo,
+  .animate-logo-underlay,
+  .animate-mask-wipe,
+  .animate-mask-wipe-delay-1,
+  .animate-mask-wipe-delay-2,
+  .glint-sweep::after {
+    animation: none !important;
+  }
+  .surface-card,
+  .surface-card:hover {
+    transition: none !important;
+    transform: none !important;
+  }
+}

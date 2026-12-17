@@ -1,0 +1,52 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+
+# Build outputs & compiled binaries
+dist/
+build/
+*.tsbuildinfo
+apps/desktop/src-tauri/target/
+apps/desktop/src-tauri/gen/
+apps/mobile/android/.gradle/
+apps/mobile/android/app/build/
+apps/mobile/android/build/
+apps/mobile/android/capacitor-cordova-android-plugins/
+apps/mobile/android/app/src/main/assets/public/
+firebase/public/assets/
+firebase/public/downloads/*.zip
+releases/*.dmg
+releases/*.exe
+releases/*.apk
+
+# Local secrets & environment variables (NEVER commit API keys!)
+.env
+.env.local
+.env.*.local
+*.key
+serviceAccountKey.json
+
+# Private agent working notes
+App Craft Memory.md
+
+# Local audio / SQLite caches
+*.sqlite
+*.sqlite-journal
+*.sqlite-wal
+*.sqlite-shm
+*.wav
+*.ogg
+*.opus
+*.m4a
+
+# Firebase local emulator & cache
+.firebase/
+firebase-debug.log
+firestore-debug.log
+ui-debug.log
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

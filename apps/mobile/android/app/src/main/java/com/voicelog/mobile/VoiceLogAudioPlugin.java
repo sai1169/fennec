@@ -1,0 +1,706 @@
+package com.voicelog.mobile;
+
+import android.Manifest;
+import android.content.Context;
+import android.content.Intent;
+import android.media.AudioDeviceInfo;
+import android.media.AudioManager;
+import android.net.Uri;
+import android.os.Build;
+import java.util.List;
+import java.util.concurrent.Executors;
+
+import java.io.BufferedInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.net.SocketTimeoutException;
+import java.nio.charset.StandardCharsets;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+import org.json.JSONObject;
+
+import androidx.core.content.ContextCompat;
+
+import com.getcapacitor.JSArray;
+import com.getcapacitor.JSObject;
+import com.getcapacitor.PermissionState;
+import com.getcapacitor.Plugin;
+import com.getcapacitor.PluginCall;
+import com.getcapacitor.PluginMethod;
+import com.getcapacitor.annotation.CapacitorPlugin;
+import com.getcapacitor.annotation.Permission;
+import com.getcapacitor.annotation.PermissionCallback;
+
+@CapacitorPlugin(
+    name = "VoiceLogAudio",
+    permissions = {
+        @Permission(alias = "audio", strings = { Manifest.permission.RECORD_AUDIO }),
+        @Permission(alias = "bluetooth", strings = { Manifest.permission.BLUETOOTH_CONNECT }),
+        @Permission(alias = "notifications", strings = { Manifest.permission.POST_NOTIFICATIONS })
+    }
+)
+public class VoiceLogAudioPlugin extends Plugin implements VoiceLogRecordingService.ServiceEventListener, VoiceLogSyncService.SyncEventListener {
+    private static volatile VoiceLogAudioPlugin instance;
+    private static volatile PluginCall pendingGoogleAuthCall;
+    private static volatile JSObject pendingGoogleAuthTokens;
+
+    private VoiceLogQueueDb queueDb;
+    private volatile ServerSocket activeAuthSocket;
+    private int lastRecoveredCount = 0;
+    private AudioManager audioManager;
+    private Object modeChangedListener;
+    private volatile boolean lastCallActive = false;
+    private volatile String lastCallLabel = null;
+
+    @Override
+    public void load() {
+        instance = this;
+        queueDb = new VoiceLogQueueDb(getContext());
+        lastRecoveredCount = queueDb.recoverInterruptedJournal();
+        VoiceLogRecordingService.setListener(this);
+        VoiceLogSyncService.setSyncListener(this);
+        audioManager = (AudioManager) getContext().getSystemService(Context.AUDIO_SERVICE);
+        startCallModeWatcher();
+        if (queueDb.countPending() > 0 && VoiceLogBackgroundProcessor.hasConfiguredApiKeys(getContext())) {
+            VoiceLogSyncService.enqueueDrain(getContext());
+        }
+    }
+
+    private void startCallModeWatcher() {
+        if (audioManager == null) return;
+        checkAndEmitCallState(audioManager.getMode());
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            try {
+                AudioManager.OnModeChangedListener l = mode -> checkAndEmitCallState(mode);
+                modeChangedListener = l;
+                audioManager.addOnModeChangedListener(Executors.newSingleThreadExecutor(), l);
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    private void checkAndEmitCallState(int mode) {
+        // Ignore MODE_IN_COMMUNICATION when Fennec itself activated it for Bluetooth headset recording
+        if (VoiceLogRecordingService.isHoldingCommunicationMode()) {
+            return;
+        }
+        boolean inCall = (mode == AudioManager.MODE_IN_CALL || mode == AudioManager.MODE_IN_COMMUNICATION);
+        String label = mode == AudioManager.MODE_IN_CALL
+            ? "Phone Call"
+            : (mode == AudioManager.MODE_IN_COMMUNICATION ? "App Call (WhatsApp / Discord / Meet)" : null);
+
+        if (inCall != lastCallActive || (label != null && !label.equals(lastCallLabel))) {
+            lastCallActive = inCall;
+            lastCallLabel = label;
+            JSObject payload = new JSObject();
+            payload.put("active", inCall);
+            if (label != null) payload.put("appName", label);
+            notifyListeners("callDetected", payload);
+        }
+    }
+
+    @PluginMethod
+    public void getActiveCallStatus(PluginCall call) {
+        if (audioManager != null) {
+            checkAndEmitCallState(audioManager.getMode());
+        }
+        JSObject res = new JSObject();
+        res.put("active", lastCallActive);
+        res.put("appName", lastCallLabel);
+        call.resolve(res);
+    }
+
+    @PluginMethod
+    public void setSpeakerphone(PluginCall call) {
+        boolean enabled = Boolean.TRUE.equals(call.getBoolean("enabled", true));
+        boolean ok = false;
+        try {
+            if (audioManager != null) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    if (enabled) {
+                        List<AudioDeviceInfo> devices = audioManager.getAvailableCommunicationDevices();
+                        for (AudioDeviceInfo d : devices) {
+                            if (d.getType() == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER) {
+                                ok = audioManager.setCommunicationDevice(d);
+                                break;
+                            }
+                        }
+                    } else {
+                        audioManager.clearCommunicationDevice();
+                        ok = true;
+                    }
+                } else {
+                    audioManager.setSpeakerphoneOn(enabled);
+                    ok = true;
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        JSObject res = new JSObject();
+        res.put("ok", ok);
+        res.put("enabled", enabled);
+        call.resolve(res);
+    }
+
+    public static void handleAuthReturnIntent(Intent intent) {
+        if (intent == null) return;
+        Uri data = intent.getData();
+        if (data == null || !"fennec".equals(data.getScheme()) || !"auth-return".equals(data.getHost())) {
+            return;
+        }
+        String fragment = data.getEncodedFragment();
+        if (fragment == null || fragment.isEmpty()) {
+            fragment = data.getEncodedQuery();
+        }
+        if (fragment == null || fragment.isEmpty()) return;
+
+        JSObject tokens = new JSObject();
+        for (String pair : fragment.split("&")) {
+            int eq = pair.indexOf('=');
+            if (eq <= 0) continue;
+            String k = Uri.decode(pair.substring(0, eq));
+            String v = Uri.decode(pair.substring(eq + 1));
+            if (("idToken".equals(k) || "accessToken".equals(k) || "email".equals(k)) && !v.isEmpty()) {
+                tokens.put(k, v);
+            }
+        }
+        if (!tokens.has("idToken") && !tokens.has("accessToken")) return;
+
+        PluginCall call = pendingGoogleAuthCall;
+        pendingGoogleAuthCall = null;
+        if (call != null) {
+            call.resolve(tokens);
+            return;
+        }
+        pendingGoogleAuthTokens = tokens;
+        VoiceLogAudioPlugin active = instance;
+        if (active != null) {
+            active.notifyListeners("googleAuthCallback", tokens);
+        }
+    }
+
+    @PluginMethod
+    public void isRecordingActive(PluginCall call) {
+        JSObject res = new JSObject();
+        res.put("active", VoiceLogRecordingService.isRunning());
+        res.put("sessionId", VoiceLogRecordingService.getActiveSessionId());
+        call.resolve(res);
+    }
+
+    @PluginMethod
+    public void checkRecoveredChunks(PluginCall call) {
+        int extra = queueDb != null ? queueDb.recoverInterruptedJournal() : 0;
+        int total = lastRecoveredCount + extra;
+        lastRecoveredCount = 0;
+        JSObject res = new JSObject();
+        res.put("recoveredCount", total);
+        call.resolve(res);
+    }
+
+    @PluginMethod
+    public void consumePendingGoogleAuth(PluginCall call) {
+        JSObject tokens = pendingGoogleAuthTokens;
+        pendingGoogleAuthTokens = null;
+        JSObject res = new JSObject();
+        if (tokens != null) {
+            res.put("idToken", tokens.optString("idToken", null));
+            res.put("accessToken", tokens.optString("accessToken", null));
+            res.put("email", tokens.optString("email", null));
+        }
+        call.resolve(res);
+    }
+
+    @PluginMethod
+    public void startRecording(PluginCall call) {
+        if (getPermissionState("audio") != PermissionState.GRANTED) {
+            requestPermissionForAlias("audio", call, "onAudioPermissionResult");
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && getPermissionState("bluetooth") != PermissionState.GRANTED) {
+            requestPermissionForAlias("bluetooth", call, "onBluetoothPermResult");
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && getPermissionState("notifications") != PermissionState.GRANTED) {
+            requestPermissionForAlias("notifications", call, "onOptionalPermResult");
+            return;
+        }
+        launchForegroundRecorder(call);
+    }
+
+    @PermissionCallback
+    private void onAudioPermissionResult(PluginCall call) {
+        if (getPermissionState("audio") == PermissionState.GRANTED) {
+            startRecording(call);
+        } else {
+            call.reject("Microphone permission is required to record audio.");
+        }
+    }
+
+    @PermissionCallback
+    private void onBluetoothPermResult(PluginCall call) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && getPermissionState("notifications") != PermissionState.GRANTED) {
+            requestPermissionForAlias("notifications", call, "onOptionalPermResult");
+            return;
+        }
+        launchForegroundRecorder(call);
+    }
+
+    @PermissionCallback
+    private void onOptionalPermResult(PluginCall call) {
+        // Proceed even if Bluetooth or notification permission was declined
+        launchForegroundRecorder(call);
+    }
+
+    private void launchForegroundRecorder(PluginCall call) {
+        String sessionId = call.getString("sessionId", "android-" + System.currentTimeMillis());
+        int chunkSec = call.getInt("chunkDurationSec", 12);
+        String routingMode = call.getString("routingMode", "auto_bluetooth_and_room");
+        boolean liveStream = Boolean.TRUE.equals(call.getBoolean("liveStream", false));
+        double initialOffsetSec = call.getDouble("initialOffsetSec", 0.0);
+        int initialChunkIndex = call.getInt("initialChunkIndex", 0);
+
+        Intent intent = new Intent(getContext(), VoiceLogRecordingService.class);
+        intent.setAction(VoiceLogRecordingService.ACTION_START);
+        intent.putExtra(VoiceLogRecordingService.EXTRA_SESSION_ID, sessionId);
+        intent.putExtra(VoiceLogRecordingService.EXTRA_CHUNK_SEC, chunkSec);
+        intent.putExtra(VoiceLogRecordingService.EXTRA_ROUTING_MODE, routingMode);
+        intent.putExtra(VoiceLogRecordingService.EXTRA_LIVE_STREAM, liveStream);
+        intent.putExtra(VoiceLogRecordingService.EXTRA_INITIAL_OFFSET_SEC, Math.max(0.0, initialOffsetSec));
+        intent.putExtra(VoiceLogRecordingService.EXTRA_INITIAL_CHUNK_INDEX, Math.max(0, initialChunkIndex));
+        ContextCompat.startForegroundService(getContext(), intent);
+
+        JSObject res = new JSObject();
+        res.put("activeInputName", VoiceLogRecordingService.getActiveInputName());
+        res.put("isBluetoothConnected", VoiceLogRecordingService.isBluetoothActive());
+        res.put("channelCount", VoiceLogRecordingService.getActiveChannelCount());
+        res.put("routingMode", routingMode);
+        call.resolve(res);
+    }
+
+    @PluginMethod
+    public void stopRecording(PluginCall call) {
+        if (VoiceLogRecordingService.isRunning()) {
+            try {
+                Intent intent = new Intent(getContext(), VoiceLogRecordingService.class);
+                intent.setAction(VoiceLogRecordingService.ACTION_STOP);
+                getContext().startService(intent);
+            } catch (Exception ignored) {
+            }
+        }
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void ackLiveStream(PluginCall call) {
+        VoiceLogRecordingService.markLiveStreamAck();
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void syncBackgroundConfig(PluginCall call) {
+        String configJson = call.getString("configJson", "");
+        if (configJson != null && !configJson.isEmpty()) {
+            VoiceLogBackgroundProcessor.saveConfigJson(getContext(), configJson);
+            if (queueDb != null && queueDb.countPending() > 0
+                && VoiceLogBackgroundProcessor.hasConfiguredApiKeys(getContext())) {
+                VoiceLogSyncService.enqueueDrain(getContext());
+            }
+        }
+        JSObject res = new JSObject();
+        res.put("nativeActive", VoiceLogBackgroundProcessor.hasConfiguredApiKeys(getContext()));
+        call.resolve(res);
+    }
+
+    @PluginMethod
+    public void registerSessionMeta(PluginCall call) {
+        if (queueDb != null) {
+            String sessionId = call.getString("sessionId", "");
+            String title = call.getString("title", "Meeting");
+            String mode = call.getString("mode", "meeting");
+            Long startedAtObj = call.getLong("startedAt", System.currentTimeMillis());
+            String tagsJson = call.getString("tagsJson", "[]");
+            String status = call.getString("status", "recording");
+            Long endedAtObj = call.getLong("endedAt", 0L);
+            Integer durObj = call.getInt("durationSec", 0);
+            queueDb.upsertSessionMeta(
+                sessionId,
+                title,
+                mode,
+                startedAtObj != null ? startedAtObj : System.currentTimeMillis(),
+                tagsJson,
+                status,
+                endedAtObj != null ? endedAtObj : 0L,
+                durObj != null ? durObj : 0
+            );
+        }
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void triggerBackgroundSync(PluginCall call) {
+        boolean active = VoiceLogBackgroundProcessor.hasConfiguredApiKeys(getContext());
+        int pending = queueDb != null ? queueDb.countPending() : 0;
+        if (active && pending > 0) {
+            VoiceLogSyncService.enqueueDrain(getContext());
+        }
+        JSObject res = new JSObject();
+        res.put("nativeActive", active);
+        res.put("pendingCount", pending);
+        call.resolve(res);
+    }
+
+    @PluginMethod
+    public void drainCompletedResults(PluginCall call) {
+        JSObject res = new JSObject();
+        res.put("results", queueDb != null ? queueDb.drainCompletedResults(50) : new JSArray());
+        call.resolve(res);
+    }
+
+    @PluginMethod
+    public void getAudioDeviceStatus(PluginCall call) {
+        JSObject res = new JSObject();
+        res.put("activeInputName", VoiceLogRecordingService.getActiveInputName());
+        res.put("isBluetoothConnected", VoiceLogRecordingService.isBluetoothActive());
+        res.put("channelCount", VoiceLogRecordingService.getActiveChannelCount());
+        res.put("routingMode", VoiceLogRecordingService.getActiveRoutingMode());
+        call.resolve(res);
+    }
+
+    @PluginMethod
+    public void listPendingChunks(PluginCall call) {
+        JSArray chunks = queueDb.listPending();
+        JSObject res = new JSObject();
+        res.put("chunks", chunks);
+        call.resolve(res);
+    }
+
+    @PluginMethod
+    public void readChunkAudioBase64(PluginCall call) {
+        String chunkId = call.getString("chunkId");
+        if (chunkId == null || chunkId.isEmpty()) {
+            call.reject("chunkId is required");
+            return;
+        }
+        try {
+            String b64 = queueDb.readChunkBase64(chunkId);
+            JSObject res = new JSObject();
+            res.put("base64", b64);
+            call.resolve(res);
+        } catch (Exception e) {
+            call.reject("Failed reading chunk: " + e.getMessage());
+        }
+    }
+
+    @PluginMethod
+    public void completeChunk(PluginCall call) {
+        String chunkId = call.getString("chunkId");
+        boolean deleteAudio = Boolean.TRUE.equals(call.getBoolean("deleteAudio", true));
+        if (chunkId != null) {
+            queueDb.completeChunk(chunkId, deleteAudio);
+        }
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void failChunk(PluginCall call) {
+        String chunkId = call.getString("chunkId");
+        String err = call.getString("error", "unknown error");
+        if (chunkId != null) {
+            queueDb.failChunk(chunkId, err);
+        }
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void consumeBootstrapConfig(PluginCall call) {
+        JSObject res = new JSObject();
+        try {
+            File f = new File(getContext().getFilesDir(), "fennec_import_keys.json");
+            if (!f.exists()) {
+                res.put("json", (Object) null);
+                call.resolve(res);
+                return;
+            }
+            byte[] buf = new byte[(int) f.length()];
+            try (FileInputStream fis = new FileInputStream(f)) {
+                int read = 0;
+                while (read < buf.length) {
+                    int n = fis.read(buf, read, buf.length - read);
+                    if (n < 0) break;
+                    read += n;
+                }
+            }
+            // Immediately wipe the one-time import file after reading
+            //noinspection ResultOfMethodCallIgnored
+            f.delete();
+            res.put("json", new String(buf, StandardCharsets.UTF_8));
+            call.resolve(res);
+        } catch (Exception e) {
+            res.put("json", (Object) null);
+            call.resolve(res);
+        }
+    }
+
+    @PluginMethod
+    public void signInWithGoogleViaBrowser(PluginCall call) {
+        String configJsonRaw = call.getString("firebaseConfigJson", "");
+        if (configJsonRaw == null || configJsonRaw.trim().isEmpty()) {
+            call.reject("Missing Firebase configuration JSON.");
+            return;
+        }
+
+        final String safeConfigJson;
+        final String projectLabel;
+        try {
+            JSONObject cfg = new JSONObject(configJsonRaw);
+            projectLabel = escapeHtml(cfg.optString("projectId", "firebase"));
+            safeConfigJson = cfg.toString()
+                .replace("<", "\\u003c")
+                .replace(">", "\\u003e")
+                .replace("&", "\\u0026");
+        } catch (Exception e) {
+            call.reject("Invalid Firebase config JSON: " + e.getMessage());
+            return;
+        }
+
+        try {
+            if (activeAuthSocket != null && !activeAuthSocket.isClosed()) {
+                try { activeAuthSocket.close(); } catch (Exception ignored) {}
+            }
+            pendingGoogleAuthCall = call;
+            pendingGoogleAuthTokens = null;
+            final ServerSocket server = new ServerSocket(0);
+            server.setSoTimeout(500);
+            activeAuthSocket = server;
+            final int port = server.getLocalPort();
+            final String html = buildGoogleAuthHtml(safeConfigJson, projectLabel);
+            final AtomicBoolean done = new AtomicBoolean(false);
+            final long deadline = System.currentTimeMillis() + 180_000L;
+
+            Thread serverThread = new Thread(() -> {
+                try {
+                    while (!done.get() && !server.isClosed() && System.currentTimeMillis() < deadline) {
+                        Socket client = null;
+                        try {
+                            client = server.accept();
+                            handleAuthHttpClient(client, html, call, done);
+                        } catch (SocketTimeoutException ignored) {
+                        } catch (Exception ex) {
+                            if (!done.get() && server.isClosed()) break;
+                        } finally {
+                            if (client != null) {
+                                try { client.close(); } catch (Exception ignored) {}
+                            }
+                        }
+                    }
+                    if (!done.get() && pendingGoogleAuthCall == call) {
+                        pendingGoogleAuthCall = null;
+                        call.reject("Google sign-in timed out before completion.");
+                    }
+                } finally {
+                    try { server.close(); } catch (Exception ignored) {}
+                }
+            }, "fennec-google-auth-loopback");
+            serverThread.setDaemon(true);
+            serverThread.start();
+
+            Intent browserIntent = new Intent(Intent.ACTION_VIEW, Uri.parse("http://localhost:" + port + "/"));
+            browserIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            getContext().startActivity(browserIntent);
+        } catch (Exception e) {
+            call.reject("Could not launch Google sign-in browser: " + e.getMessage());
+        }
+    }
+
+    private void handleAuthHttpClient(Socket client, String html, PluginCall call, AtomicBoolean done) throws Exception {
+        client.setSoTimeout(5000);
+        InputStream in = new BufferedInputStream(client.getInputStream());
+        ByteArrayOutputStream raw = new ByteArrayOutputStream();
+        byte[] buf = new byte[2048];
+        int headerEnd = -1;
+
+        while (headerEnd < 0 && raw.size() < 65536) {
+            int n = in.read(buf);
+            if (n < 0) break;
+            raw.write(buf, 0, n);
+            byte[] cur = raw.toByteArray();
+            for (int i = 0; i <= cur.length - 4; i++) {
+                if (cur[i] == '\r' && cur[i + 1] == '\n' && cur[i + 2] == '\r' && cur[i + 3] == '\n') {
+                    headerEnd = i + 4;
+                    break;
+                }
+            }
+        }
+        if (headerEnd < 0) return;
+
+        byte[] allBytes = raw.toByteArray();
+        String headers = new String(allBytes, 0, headerEnd, StandardCharsets.UTF_8);
+        String[] lines = headers.split("\r\n");
+        if (lines.length == 0) return;
+        String[] reqParts = lines[0].split(" ");
+        if (reqParts.length < 2) return;
+        String method = reqParts[0];
+        String path = reqParts[1];
+
+        int contentLength = 0;
+        for (int i = 1; i < lines.length; i++) {
+            int idx = lines[i].indexOf(':');
+            if (idx > 0 && lines[i].substring(0, idx).trim().equalsIgnoreCase("content-length")) {
+                try {
+                    contentLength = Math.min(1048576, Integer.parseInt(lines[i].substring(idx + 1).trim()));
+                } catch (NumberFormatException ignored) {}
+            }
+        }
+
+        ByteArrayOutputStream bodyStream = new ByteArrayOutputStream();
+        int extra = allBytes.length - headerEnd;
+        if (extra > 0) {
+            bodyStream.write(allBytes, headerEnd, Math.min(extra, contentLength));
+        }
+        while (bodyStream.size() < contentLength) {
+            int n = in.read(buf);
+            if (n < 0) break;
+            int toWrite = Math.min(n, contentLength - bodyStream.size());
+            bodyStream.write(buf, 0, toWrite);
+        }
+
+        OutputStream out = client.getOutputStream();
+        if ("OPTIONS".equals(method)) {
+            writeHttpResponse(out, "204 No Content", "text/plain", new byte[0]);
+        } else if ("GET".equals(method) && ("/".equals(path) || path.startsWith("/?"))) {
+            writeHttpResponse(out, "200 OK", "text/html; charset=utf-8", html.getBytes(StandardCharsets.UTF_8));
+        } else if ("POST".equals(method) && "/complete".equals(path)) {
+            String bodyStr = new String(bodyStream.toByteArray(), StandardCharsets.UTF_8);
+            JSONObject obj = new JSONObject(bodyStr);
+            JSObject result = new JSObject();
+            if (!obj.isNull("idToken")) result.put("idToken", obj.optString("idToken"));
+            if (!obj.isNull("accessToken")) result.put("accessToken", obj.optString("accessToken"));
+            if (!obj.isNull("email")) result.put("email", obj.optString("email"));
+            if (done.compareAndSet(false, true)) {
+                if (pendingGoogleAuthCall == call) {
+                    pendingGoogleAuthCall = null;
+                    call.resolve(result);
+                }
+            }
+            writeHttpResponse(out, "200 OK", "application/json", "{\"ok\":true}".getBytes(StandardCharsets.UTF_8));
+            Thread.sleep(120);
+        } else {
+            writeHttpResponse(out, "404 Not Found", "text/plain", "Not found".getBytes(StandardCharsets.UTF_8));
+        }
+    }
+
+    private static void writeHttpResponse(OutputStream out, String status, String contentType, byte[] body) throws Exception {
+        String header = "HTTP/1.1 " + status + "\r\n"
+            + "Content-Type: " + contentType + "\r\n"
+            + "Content-Length: " + body.length + "\r\n"
+            + "Cache-Control: no-store\r\n"
+            + "Access-Control-Allow-Origin: *\r\n"
+            + "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+            + "Access-Control-Allow-Headers: Content-Type\r\n"
+            + "Connection: close\r\n\r\n";
+        out.write(header.getBytes(StandardCharsets.UTF_8));
+        out.write(body);
+        out.flush();
+    }
+
+    private static String escapeHtml(String s) {
+        return s.replace("&", "&amp;")
+            .replace("<", "&lt;")
+            .replace(">", "&gt;")
+            .replace("\"", "&quot;")
+            .replace("'", "&#39;");
+    }
+
+    private static String buildGoogleAuthHtml(String safeConfigJson, String escapedProject) {
+        return "<!doctype html><html lang='en'><head><meta charset='utf-8'/>"
+            + "<meta name='viewport' content='width=device-width,initial-scale=1'/>"
+            + "<title>Fennec · Sign in with Google</title>"
+            + "<style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0D0C0B;color:#F3EDE2;font-family:-apple-system,BlinkMacSystemFont,Roboto,sans-serif;padding:24px;}"
+            + ".card{max-width:410px;width:100%;background:#151412;border:1px solid rgba(255,255,255,.12);border-radius:16px;padding:28px;}"
+            + ".badge{font-family:monospace;font-size:11px;letter-spacing:.14em;color:#D99B52;margin-bottom:10px;}"
+            + "h1{margin:0 0 8px;font-size:22px;}p{margin:0 0 18px;font-size:14px;line-height:1.5;color:#B5AEA3;}"
+            + ".btn{display:block;width:100%;border:0;border-radius:10px;padding:13px 16px;font-size:15px;font-weight:600;cursor:pointer;background:#D99B52;color:#0D0C0B;text-align:center;text-decoration:none;box-sizing:border-box;}"
+            + ".alt{margin-top:10px;width:100%;border:1px solid rgba(255,255,255,.14);border-radius:10px;padding:10px 14px;font-size:13px;background:transparent;color:#C8C2B8;cursor:pointer;}"
+            + ".st{margin-top:16px;font-family:monospace;font-size:12px;color:#D99B52;word-break:break-word;}.ok{color:#79B487;}</style></head><body>"
+            + "<div class='card'><div class='badge'>FENNEC · FIREBASE SYNC</div>"
+            + "<h1>Sign in with Google</h1>"
+            + "<p>Sign in once on Chrome to sync recordings between your phone and laptop in project <strong>" + escapedProject + "</strong>.</p>"
+            + "<button id='gbtn' class='btn'>Continue with Google</button>"
+            + "<button id='rbtn' class='alt' style='display:none'>Try redirect sign-in</button>"
+            + "<a id='ret' class='btn' href='fennec://auth-return' style='display:none;margin-top:12px;'>Return to Fennec →</a>"
+            + "<div id='st' class='st'></div></div>"
+            + "<script src='https://www.gstatic.com/firebasejs/11.10.0/firebase-app-compat.js'></script>"
+            + "<script src='https://www.gstatic.com/firebasejs/11.10.0/firebase-auth-compat.js'></script>"
+            + "<script>const cfg=" + safeConfigJson + ";"
+            + "const st=document.getElementById('st'),g=document.getElementById('gbtn'),r=document.getElementById('rbtn'),ret=document.getElementById('ret');"
+            + "firebase.initializeApp(cfg);const auth=firebase.auth();const prov=new firebase.auth.GoogleAuthProvider();prov.setCustomParameters({prompt:'select_account'});"
+            + "async function done(res){const c=(res&&res.credential)||(firebase.auth.GoogleAuthProvider.credentialFromResult&&firebase.auth.GoogleAuthProvider.credentialFromResult(res))||null;"
+            + "const p={idToken:(c&&c.idToken)||null,accessToken:(c&&c.accessToken)||null,email:(res&&res.user&&res.user.email)||null};"
+            + "if(!p.idToken&&!p.accessToken)throw new Error('No Google token returned.');"
+            + "const q=new URLSearchParams();if(p.idToken)q.set('idToken',p.idToken);if(p.accessToken)q.set('accessToken',p.accessToken);if(p.email)q.set('email',p.email);"
+            + "const deep='fennec://auth-return#'+q.toString();"
+            + "try{await fetch('/complete',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(p)});}catch(_){}"
+            + "st.className='st ok';st.textContent='✓ Signed in as '+(p.email||'Google account')+'. Returning to Fennec…';"
+            + "g.style.display='none';r.style.display='none';ret.href=deep;ret.style.display='block';"
+            + "setTimeout(()=>{window.location.href=deep;},200);}"
+            + "auth.getRedirectResult().then(res=>{if(res&&res.user)done(res).catch(e=>{st.textContent=e.message;});}).catch(()=>{});"
+            + "g.addEventListener('click',()=>{g.disabled=true;st.textContent='Opening Google…';auth.signInWithPopup(prov).then(done).catch(e=>{g.disabled=false;r.style.display='block';st.textContent=(e&&e.message)||String(e);});});"
+            + "r.addEventListener('click',()=>{st.textContent='Redirecting…';auth.signInWithRedirect(prov);});"
+            + "</script></body></html>";
+    }
+
+    @Override
+    public void onAudioLevels(double meLevel) {
+        JSObject payload = new JSObject();
+        payload.put("me", meLevel);
+        payload.put("others", 0.0);
+        notifyListeners("audioLevels", payload);
+    }
+
+    @Override
+    public void onChunkReady() {
+        notifyListeners("chunkReady", new JSObject());
+    }
+
+    @Override
+    public void onLivePcmFrame(String speaker, String pcm16Base64, double offsetSec, double durationSec) {
+        JSObject payload = new JSObject();
+        payload.put("speaker", speaker);
+        payload.put("pcm16Base64", pcm16Base64);
+        payload.put("offsetSec", offsetSec);
+        payload.put("durationSec", durationSec);
+        notifyListeners("livePcmFrame", payload);
+    }
+
+    @Override
+    public void onDeviceChanged(String activeInputName, boolean isBluetooth, int channelCount, String routingMode) {
+        JSObject payload = new JSObject();
+        payload.put("activeInputName", activeInputName);
+        payload.put("isBluetoothConnected", isBluetooth);
+        payload.put("channelCount", channelCount);
+        payload.put("routingMode", routingMode);
+        notifyListeners("audioDeviceChanged", payload);
+    }
+
+    @Override
+    public void onRecordingStopped(String sessionId) {
+        JSObject payload = new JSObject();
+        payload.put("sessionId", sessionId);
+        notifyListeners("recordingStopped", payload);
+    }
+
+    @Override
+    public void onNativeChunkProcessed(String sessionId, String chunkId, boolean cloudUploaded, int remaining) {
+        JSObject payload = new JSObject();
+        payload.put("sessionId", sessionId);
+        payload.put("chunkId", chunkId);
+        payload.put("cloudUploaded", cloudUploaded);
+        payload.put("remaining", remaining);
+        notifyListeners("nativeChunkProcessed", payload);
+    }
+}

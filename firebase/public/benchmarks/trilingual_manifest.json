@@ -1,0 +1,30 @@
+{
+  "mixed_wav": "benchmarks/trilingual_en_hi_te.wav",
+  "mixed_duration_sec": 21.78,
+  "mixed_bytes": 696944,
+  "clips": {
+    "en": {
+      "lang": "en",
+      "dataset": "openslr/librispeech_asr/clean",
+      "truth": "CONCORD RETURNED TO ITS PLACE AMIDST THE TENTS",
+      "wav": "benchmarks/clip_en_16k.wav",
+      "duration_sec": 3.5
+    },
+    "hi": {
+      "lang": "hi",
+      "dataset": "disco-eth/WorldSpeech/hi_in/train",
+      "truth": "ा की कार्यवाही प्रारम्भ की जाती है । अब प्रश्नोत्तर काल होगा",
+      "orig_dur": 5.53,
+      "wav": "benchmarks/clip_hi_16k.wav",
+      "duration_sec": 5.53
+    },
+    "te": {
+      "lang": "te",
+      "dataset": "disco-eth/WorldSpeech/te_in/train",
+      "truth": "వృద్ధులు దివ్యాంగులు దీర్ఘకాలిక వ్యాధులున్న వారికీ ఉచిత ప్రత్యేక దర్శనం టోకెన్ల కోటాను న మధ్యాహ్నం గంటలకు ఆన్లైన్లో విడుదల చేయనున్నట్లు టిటిడి తెలిపింద",
+      "orig_dur": 11.74,
+      "wav": "benchmarks/clip_te_16k.wav",
+      "duration_sec": 11.74
+    }
+  }
+}
