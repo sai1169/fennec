@@ -28,31 +28,13 @@ export interface LivePcmFrameEvent {
   durationSec: number;
 }
 
-export interface DesktopDictationChunkEvent {
-  index: number;
-  base64Wav: string;
-  mimeType: string;
-  durationSec: number;
-}
-
 export interface DesktopDictationAudioEvent {
+  /** The complete recording, used only if live transcription did not work. */
   base64Wav: string;
   mimeType: string;
   durationSec: number;
   activeApp?: string | null;
-  stopCaptureMs?: number;
-  streamedChunks?: number;
-}
-
-export interface DesktopSpeechBenchmarkPayload {
-  spokenScript: string;
-  totalDurationSec: number;
-  rawWavBase64: string;
-  preChunks: Array<{ index: number; base64Wav: string; durationSec: number }>;
-  tailWavBase64: string;
-  tailDurationSec: number;
-  meetingChunksCount: number;
-  localDspMs: number;
+  heardSpeech: boolean;
 }
 
 export interface DesktopMeetingDetectedEvent {
@@ -120,7 +102,10 @@ export const desktopBridge = {
     sessionId: string;
     captureSystemAudio: boolean;
     chunkDurationSec: number;
+    /** The live words are the transcript. */
     liveStream?: boolean;
+    /** Live words are only shown while the normal recording goes on. */
+    livePreview?: boolean;
     initialOffsetSec?: number;
     initialChunkIndex?: number;
   }): Promise<void> {
@@ -129,6 +114,7 @@ export const desktopBridge = {
       captureSystemAudio: opts.captureSystemAudio,
       chunkDurationSec: opts.chunkDurationSec,
       liveStream: Boolean(opts.liveStream),
+      livePreview: Boolean(opts.livePreview),
       initialOffsetSec: Math.max(0, opts.initialOffsetSec ?? 0),
       initialChunkIndex: Math.max(0, Math.floor(opts.initialChunkIndex ?? 0)),
     });
@@ -138,8 +124,22 @@ export const desktopBridge = {
     await tauriInvoke("stop_recording");
   },
 
-  async startDictation(): Promise<void> {
-    await tauriInvoke("start_dictation");
+  /** Downloads a newer version if there is one. Returns its number once it can be installed. */
+  async checkUpdate(): Promise<string | null> {
+    return tauriInvoke<string | null>("check_update");
+  },
+
+  /** Replaces the app and restarts it. */
+  async installUpdate(): Promise<void> {
+    await tauriInvoke("install_update");
+  },
+
+  async idleSeconds(): Promise<number> {
+    return tauriInvoke<number>("idle_seconds");
+  },
+
+  async startDictation(handsFree: boolean): Promise<void> {
+    await tauriInvoke("start_dictation", { handsFree });
   },
 
   async cancelDictation(): Promise<void> {
@@ -156,12 +156,6 @@ export const desktopBridge = {
 
   async stopDictation(): Promise<DesktopDictationAudioEvent | null> {
     return tauriInvoke<DesktopDictationAudioEvent | null>("stop_dictation");
-  },
-
-  async generateSampleSpeechBenchmark(durationSec = 10): Promise<DesktopSpeechBenchmarkPayload> {
-    return tauriInvoke<DesktopSpeechBenchmarkPayload>("generate_sample_speech_benchmark", {
-      durationSec,
-    });
   },
 
   async injectDictatedText(text: string): Promise<InjectDictationResult> {
@@ -230,8 +224,41 @@ export const desktopBridge = {
     return bytes;
   },
 
-  async completeChunk(chunkId: string, deleteAudio: boolean): Promise<void> {
-    await tauriInvoke("complete_chunk", { chunkId, deleteAudio });
+  /** With `keepAudio`, the compact file moves to this meeting's permanent folder instead. */
+  async completeChunk(chunkId: string, deleteAudio: boolean, keepAudio = false): Promise<void> {
+    await tauriInvoke("complete_chunk", { chunkId, deleteAudio, keepAudio });
+  },
+
+  async saveDownloadPart(name: string, bytes: Uint8Array, path?: string): Promise<string> {
+    const { invoke } = await import("@tauri-apps/api/core");
+    return invoke<string>("save_download_part", bytes, {
+      headers: { "x-name": encodeURIComponent(name), ...(path ? { "x-path": encodeURIComponent(path) } : {}) },
+    });
+  },
+
+  async compressDownload(path: string): Promise<string> {
+    return tauriInvoke<string>("compress_download", { path });
+  },
+
+  /** Returns the .wav as .m4a, or nothing if this computer cannot compress it. */
+  async compressAudio(wav: Uint8Array): Promise<Uint8Array> {
+    const { invoke } = await import("@tauri-apps/api/core");
+    return new Uint8Array(await invoke<ArrayBuffer>("compress_audio", wav));
+  },
+
+  async keepMeetingAudioFile(sessionId: string, name: string, bytes: Uint8Array): Promise<void> {
+    const { invoke } = await import("@tauri-apps/api/core");
+    await invoke("keep_meeting_audio_file", bytes, {
+      headers: { "x-session": encodeURIComponent(sessionId), "x-name": encodeURIComponent(name) },
+    });
+  },
+
+  async deleteMeetingAudioFiles(sessionId: string): Promise<void> {
+    await tauriInvoke("delete_meeting_audio_files", { sessionId });
+  },
+
+  async revealInFolder(target: { path?: string; sessionId?: string }): Promise<void> {
+    await tauriInvoke("reveal_in_folder", { path: target.path ?? null, sessionId: target.sessionId ?? null });
   },
 
   async failChunk(chunkId: string, error: string): Promise<void> {
@@ -331,8 +358,18 @@ export const desktopBridge = {
     return tauriListen<void>("open-settings-requested", cb);
   },
 
-  onDictationChunk(cb: (chunk: DesktopDictationChunkEvent) => void): Promise<() => void> {
-    return tauriListen<DesktopDictationChunkEvent>("dictation-chunk", cb);
+  /** 100 ms of sound at a time while dictating, as 16 kHz 16-bit audio. */
+  onDictationPcm(cb: (pcm16Base64: string) => void): Promise<() => void> {
+    return tauriListen<{ pcm16Base64: string }>("dictation-pcm", (ev) => cb(ev.pcm16Base64));
+  },
+
+  /** Shows the words being spoken on the voice bar. */
+  async setDictationPreview(text: string): Promise<void> {
+    await tauriInvoke("set_dictation_preview", { text });
+  },
+
+  async showDictationMessage(text: string): Promise<void> {
+    await tauriInvoke("show_dictation_message", { text });
   },
 
   onDictationStatusChanged(

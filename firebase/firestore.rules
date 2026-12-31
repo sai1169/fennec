@@ -5,8 +5,8 @@ rules_version = '2';
 // ===============================================================
 //
 // Strictly single-owner per authenticated Firebase Auth user (`users/{userId}`).
-// All audio transcription and AI calls happen client-side; API keys are stored
-// strictly locally on-device and are NEVER permitted in Firestore.
+// All audio transcription and AI calls happen client-side. API keys are kept only in
+// `private/keys`, which nobody but their owner can read through the app.
 // Epoch millisecond timestamps (numbers) are validated as positive bounded
 // numbers rather than `request.time` recency so offline-first recordings and
 // local-to-cloud sync continue working seamlessly after being offline.
@@ -92,6 +92,13 @@ rules_version = '2';
 //      - sizeBytes: number (int or float, 1..700000)
 //      - createdAt: number (int or float, > 0, <= 32503680000000, IMMUTABLE on update)
 //
+// 5. Collection: users/{userId}/private/{docId}: 'keys' or 'setup', nothing else
+//      - keys:  geminiApiKey: string, groqApiKey: string, enabled: bool, updatedAt: number
+//      - setup: data: string (settings that suit every device, as JSON), updatedAt: number
+//
+// 6. Collection: users/{userId}/notes/{noteId}
+//      - id, title (0..300), content (0..200000), createdAt, updatedAt, deleted: bool
+//
 // ===============================================================
 
 service cloud.firestore {
@@ -106,9 +113,15 @@ service cloud.firestore {
       return request.auth != null;
     }
 
+    // Who may use this project. `scripts/deploy-firebase.mjs` puts the account ids from
+    // firebase/members.local.json here; without that file any signed-in account may.
+    function isMember() {
+      return true;
+    }
+
     // Check if the authenticated caller owns the path-scoped userId
     function isOwner(userId) {
-      return isAuthenticated() && request.auth.uid == userId;
+      return isAuthenticated() && request.auth.uid == userId && isMember();
     }
 
     // Validate that all required keys exist on a map/document
@@ -358,6 +371,33 @@ service cloud.firestore {
         isPositiveEpoch(data.createdAt);
     }
 
+    function isValidKeys(data) {
+      let fields = ['geminiApiKey', 'groqApiKey', 'enabled', 'updatedAt'];
+      return hasRequiredFields(data, fields) && hasOnlyAllowedFields(data, fields) &&
+        isValidString(data.geminiApiKey, 0, 20000) &&
+        isValidString(data.groqApiKey, 0, 500) &&
+        data.enabled is bool &&
+        isPositiveEpoch(data.updatedAt);
+    }
+
+    function isValidSetup(data) {
+      let fields = ['data', 'updatedAt'];
+      return hasRequiredFields(data, fields) && hasOnlyAllowedFields(data, fields) &&
+        isValidString(data.data, 2, 200000) &&
+        isPositiveEpoch(data.updatedAt);
+    }
+
+    function isValidNote(data, noteId) {
+      let fields = ['id', 'title', 'content', 'createdAt', 'updatedAt', 'deleted'];
+      return hasRequiredFields(data, fields) && hasOnlyAllowedFields(data, fields) &&
+        isValidDocId(data.id) && data.id == noteId &&
+        isValidString(data.title, 0, 300) &&
+        isValidString(data.content, 0, 200000) &&
+        isPositiveEpoch(data.createdAt) &&
+        isPositiveEpoch(data.updatedAt) &&
+        data.deleted is bool;
+    }
+
     // ===============================================================
     // Collection Rules
     // ===============================================================
@@ -395,6 +435,20 @@ service cloud.firestore {
           docId == 'preferences' &&
           isValidPreferences(request.resource.data);
         allow delete: if isOwner(userId) && docId == 'preferences';
+      }
+
+      // API keys and setup, so a new device has them after signing in
+      match /private/{docId} {
+        allow read, delete: if isOwner(userId) && docId in ['keys', 'setup'];
+        allow create, update: if isOwner(userId) && (
+          (docId == 'keys' && isValidKeys(request.resource.data)) ||
+          (docId == 'setup' && isValidSetup(request.resource.data)));
+      }
+
+      // Personal notes
+      match /notes/{noteId} {
+        allow read, delete: if isOwner(userId);
+        allow create, update: if isOwner(userId) && isValidNote(request.resource.data, noteId);
       }
 
       // Compressed meeting audio chunks for Spark-tier cross-device sync, owned strictly by userId

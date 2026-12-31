@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta name="robots" content="noindex" />
+<title>Fennec downloads</title>
+<style>
+  body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #0b0a09; color: #f4f1ea; font: 16px/1.5 system-ui, sans-serif; }
+  main { width: min(420px, calc(100vw - 48px)); }
+  h1 { font-size: 20px; font-weight: 500; margin: 0 0 20px; }
+  #total { font-size: 72px; line-height: 1; font-variant-numeric: tabular-nums; }
+  dl { display: grid; grid-template-columns: 1fr auto; gap: 10px 24px; margin: 28px 0; padding-top: 20px; border-top: 1px solid #2a2723; }
+  dd { margin: 0; font-variant-numeric: tabular-nums; }
+  p { color: #a8a196; font-size: 14px; margin: 0; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Fennec downloads</h1>
+  <div id="total">…</div>
+  <dl><dt>Mac</dt><dd id="mac">…</dd><dt>Android</dt><dd id="android">…</dd></dl>
+  <p id="note">Counted by GitHub since the first version there. Automatic updates are not included.</p>
+</main>
+<script>
+  (async () => {
+    const count = { mac: 0, android: 0 };
+    for (let page = 1; ; page++) {
+      const res = await fetch(`https://api.github.com/repos/sai1169/fennec/releases?per_page=100&page=${page}`);
+      if (!res.ok) throw new Error(res.status);
+      const releases = await res.json();
+      for (const { assets } of releases)
+        for (const { name, download_count } of assets) {
+          if (name.endsWith(".dmg")) count.mac += download_count;
+          if (name.endsWith(".apk")) count.android += download_count;
+        }
+      if (releases.length < 100) break;
+    }
+    const show = (id, n) => (document.getElementById(id).textContent = n.toLocaleString());
+    show("mac", count.mac);
+    show("android", count.android);
+    show("total", count.mac + count.android);
+  })().catch(() => {
+    for (const id of ["total", "mac", "android"]) document.getElementById(id).textContent = "–";
+    document.getElementById("note").textContent = "The numbers can't be loaded right now. Try again in a while.";
+  });
+</script>
+</body>
+</html>

@@ -758,3 +758,16 @@ impl Drop for WindowsMeetingDetector {
         self.stop_flag.store(true, Ordering::Relaxed);
     }
 }
+
+/// Seconds since the keyboard or mouse was last used.
+pub fn idle_seconds() -> u64 {
+    use windows_sys::Win32::System::SystemInformation::GetTickCount;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+    let mut info = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+    unsafe {
+        if GetLastInputInfo(&mut info) == 0 {
+            return 0;
+        }
+        u64::from(GetTickCount().wrapping_sub(info.dwTime) / 1000)
+    }
+}

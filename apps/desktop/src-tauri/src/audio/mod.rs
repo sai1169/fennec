@@ -10,11 +10,11 @@ use serde::Serialize;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tauri::{AppHandle, Emitter};
 
 use crate::audio::vad_chunker::{
-    compute_rms, DictationStreamChunker, LinearMonoResampler, VadChunker,
+    compute_rms, LinearMonoResampler, VadChunker,
 };
 use crate::dictation::get_frontmost_app_name;
 use crate::queue::{encode_wav_16k_mono_bytes, ChunkQueueDb};
@@ -38,6 +38,14 @@ pub struct LivePcmFramePayload {
 /// Lightweight 16kHz PCM16 frame emitter for standalone `gemini-transcribe-live-1` streaming.
 /// Applies a gentle RMS speech gate (with 400ms pre-roll + 2.6s trailing silence) so dead air
 /// consumes ZERO API TPM while still giving server VAD ample trailing silence to finalize sentences.
+/// True when live words are only shown while the normal recording and transcript carry on. False means
+/// the live words are the transcript, so nothing is queued.
+static LIVE_IS_PREVIEW: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn live_replaces_recording() -> bool {
+    !LIVE_IS_PREVIEW.load(Ordering::Relaxed)
+}
+
 pub struct LivePcmEmitter {
     speaker: String,
     session_start_ms: i64,
@@ -147,22 +155,14 @@ impl LivePcmEmitter {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct DictationChunkEvent {
-    pub index: u32,
-    pub base64_wav: String,
-    pub mime_type: String,
-    pub duration_sec: f64,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
 pub struct DictationAudioPayload {
+    /// Everything that was said, used only if live transcription did not work.
     pub base64_wav: String,
     pub mime_type: String,
     pub duration_sec: f64,
     pub active_app: Option<String>,
-    pub stop_capture_ms: u64,
-    pub streamed_chunks: u32,
+    /// False when nothing louder than room noise was heard.
+    pub heard_speech: bool,
 }
 
 struct ActiveRecordingSession {
@@ -177,11 +177,58 @@ struct ActiveRecordingSession {
 
 struct ActiveDictationSession {
     stop_flag: Arc<AtomicBool>,
-    chunker: Arc<Mutex<DictationStreamChunker>>,
-    streamed_chunks: Arc<std::sync::atomic::AtomicU32>,
+    heard: Arc<Mutex<DictationAudio>>,
     active_app: Option<String>,
     mic_thread: Option<JoinHandle<()>>,
 }
+
+/// Sound captured while dictating: streamed out in small pieces, and kept whole as a fallback.
+#[derive(Default)]
+struct DictationAudio {
+    samples: Vec<f32>,
+    sent: usize,
+    loud_frames: u32,
+}
+
+impl DictationAudio {
+    const FRAME: usize = 1_600; // 100 ms
+
+    fn push(&mut self, mono: &[f32], level: f32) -> Vec<Vec<u8>> {
+        self.samples.extend_from_slice(mono);
+        if level > 0.006 {
+            self.loud_frames += 1;
+        }
+        let mut out = Vec::new();
+        while self.samples.len() - self.sent >= Self::FRAME {
+            let frame = &self.samples[self.sent..self.sent + Self::FRAME];
+            out.push(
+                frame
+                    .iter()
+                    .flat_map(|s| ((s.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes())
+                    .collect(),
+            );
+            self.sent += Self::FRAME;
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DictationPcmEvent {
+    pcm16_base64: String,
+}
+
+#[cfg(target_os = "macos")]
+fn show_dictation_level(level: f32) {
+    extern "C" {
+        fn fennec_bar_level(level: f32);
+    }
+    // Speech sits around 0.02 to 0.15, so stretch that over the whole bar
+    unsafe { fennec_bar_level((level * 14.0).sqrt().min(1.0)) };
+}
+#[cfg(not(target_os = "macos"))]
+fn show_dictation_level(_level: f32) {}
 
 pub struct DesktopAudioController {
     recording: Mutex<Option<ActiveRecordingSession>>,
@@ -209,9 +256,12 @@ impl DesktopAudioController {
         capture_system_audio: bool,
         chunk_duration_sec: u32,
         live_stream: bool,
+        live_preview: bool,
         initial_offset_sec: f64,
         initial_chunk_index: u32,
     ) -> Result<(), String> {
+        LIVE_IS_PREVIEW.store(live_preview, Ordering::Relaxed);
+        let live_stream = live_stream || live_preview;
         let mut guard = self
             .recording
             .lock()
@@ -254,8 +304,9 @@ impl DesktopAudioController {
             }
         });
 
-        // Wait up to 3s for mic stream initialization confirmation
-        match rx_ready.recv_timeout(Duration::from_secs(3)) {
+        // The first time (and after an app update) macOS asks the user for microphone access, and the
+        // microphone only opens once they answer, so allow plenty of time for that.
+        match rx_ready.recv_timeout(Duration::from_secs(120)) {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
                 stop_flag.store(true, Ordering::Relaxed);
@@ -263,9 +314,9 @@ impl DesktopAudioController {
                 return Err(e);
             }
             Err(_) => {
+                // Not joined: the thread is stuck inside the permission prompt and exits once it returns
                 stop_flag.store(true, Ordering::Relaxed);
-                let _ = mic_thread.join();
-                return Err("Timed out initializing microphone device.".to_string());
+                return Err("The microphone did not start. Allow microphone access for Fennec, then try again.".to_string());
             }
         }
 
@@ -404,28 +455,20 @@ impl DesktopAudioController {
             return Ok(());
         }
 
-        // Capture focused destination app right when dictation begins (Wispr Flow style!)
+        // The app being typed into, noted now because the user may switch while speaking
         let active_app = get_frontmost_app_name();
         let stop_flag = Arc::new(AtomicBool::new(false));
-        let chunker = Arc::new(Mutex::new(DictationStreamChunker::new()));
-        let streamed_chunks = Arc::new(AtomicU32::new(0));
+        let heard = Arc::new(Mutex::new(DictationAudio::default()));
         let (tx_ready, rx_ready) = std::sync::mpsc::channel::<Result<(), String>>();
 
         let stop_clone = Arc::clone(&stop_flag);
-        let chunker_clone = Arc::clone(&chunker);
-        let streamed_clone = Arc::clone(&streamed_chunks);
-
+        let heard_clone = Arc::clone(&heard);
         let mic_thread = thread::spawn(move || {
-            let _ = run_dictation_capture_loop(
-                app,
-                stop_clone,
-                chunker_clone,
-                streamed_clone,
-                tx_ready,
-            );
+            let _ = run_dictation_capture_loop(app, stop_clone, heard_clone, tx_ready);
         });
 
-        match rx_ready.recv_timeout(Duration::from_secs(3)) {
+        // The first use waits here until the user answers the macOS microphone question
+        match rx_ready.recv_timeout(Duration::from_secs(120)) {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
                 stop_flag.store(true, Ordering::Relaxed);
@@ -434,15 +477,13 @@ impl DesktopAudioController {
             }
             Err(_) => {
                 stop_flag.store(true, Ordering::Relaxed);
-                let _ = mic_thread.join();
-                return Err("Timed out starting dictation microphone.".to_string());
+                return Err("The microphone did not start. Allow microphone access for Fennec.".to_string());
             }
         }
 
         *guard = Some(ActiveDictationSession {
             stop_flag,
-            chunker,
-            streamed_chunks,
+            heard,
             active_app,
             mic_thread: Some(mic_thread),
         });
@@ -450,7 +491,6 @@ impl DesktopAudioController {
     }
 
     pub fn stop_dictation(&self) -> Result<Option<DictationAudioPayload>, String> {
-        let stop_started = Instant::now();
         let active = {
             let mut guard = self
                 .dictation
@@ -458,7 +498,6 @@ impl DesktopAudioController {
                 .map_err(|_| "Dictation state poisoned".to_string())?;
             guard.take()
         };
-
         let Some(mut sess) = active else {
             return Ok(None);
         };
@@ -468,34 +507,45 @@ impl DesktopAudioController {
             let _ = h.join();
         }
 
-        let streamed = sess.streamed_chunks.load(Ordering::Relaxed);
-        let tail = sess
-            .chunker
-            .lock()
-            .map_err(|_| "Dictation chunker poisoned".to_string())?
-            .flush();
-
-        let (base64_wav, duration_sec) = match tail {
-            Some(chunk) => {
-                let wav_bytes = encode_wav_16k_mono_bytes(&chunk.samples)?;
-                let b64 = base64::engine::general_purpose::STANDARD.encode(wav_bytes);
-                (b64, chunk.duration_sec)
-            }
-            None => (String::new(), 0.0),
-        };
-
-        if base64_wav.is_empty() && streamed == 0 {
+        let audio = std::mem::take(&mut *sess.heard.lock().map_err(|_| "Dictation audio poisoned".to_string())?);
+        if audio.samples.is_empty() {
             return Ok(None);
         }
-
+        let duration_sec = audio.samples.len() as f64 / 16_000.0;
+        let wav = encode_wav_16k_mono_bytes(&audio.samples)?;
         Ok(Some(DictationAudioPayload {
-            base64_wav,
+            base64_wav: base64::engine::general_purpose::STANDARD.encode(wav),
             mime_type: "audio/wav".to_string(),
             duration_sec,
             active_app: sess.active_app,
-            stop_capture_ms: stop_started.elapsed().as_millis() as u64,
-            streamed_chunks: streamed,
+            heard_speech: audio.loud_frames >= 6,
         }))
+    }
+}
+
+/// Development builds can read a 16 kHz mono .wav instead of the microphone, so recording can be
+/// tested end to end without making a sound.
+#[cfg(debug_assertions)]
+fn test_mic() -> Option<Vec<f32>> {
+    let path = std::env::var("FENNEC_TEST_MIC").ok()?;
+    let mut reader = hound::WavReader::open(path).ok()?;
+    Some(reader.samples::<i16>().flatten().map(|s| s as f32 / 32768.0).collect())
+}
+#[cfg(not(debug_assertions))]
+fn test_mic() -> Option<Vec<f32>> {
+    None
+}
+
+/// Feeds `samples` in real time, followed by silence, until told to stop.
+fn play_test_mic(samples: &[f32], stop: &AtomicBool, mut push: impl FnMut(&[f32])) {
+    let started = std::time::Instant::now();
+    let silence = [0.0002_f32; 320];
+    let mut n = 0;
+    while !stop.load(Ordering::Relaxed) {
+        push(samples.get(n * 320..(n + 1) * 320).unwrap_or(&silence));
+        n += 1;
+        let due = Duration::from_millis(20 * n as u64);
+        thread::sleep(due.saturating_sub(started.elapsed()));
     }
 }
 
@@ -532,8 +582,11 @@ fn run_mic_capture_loop(
         }
     };
 
-    let sample_rate = config.sample_rate().0;
-    let channels = config.channels() as usize;
+    let test_mic = test_mic();
+    let (sample_rate, channels) = match test_mic {
+        Some(_) => (16_000, 1),
+        None => (config.sample_rate().0, config.channels() as usize),
+    };
     let sample_format = config.sample_format();
     let stream_config: cpal::StreamConfig = config.into();
 
@@ -573,7 +626,9 @@ fn run_mic_capture_loop(
                 // Standalone Live Stream mode: emit PCM frames directly and SKIP chunk queue (zero duplication!)
                 if let Some(emitter) = live_emitter.as_mut() {
                     emitter.push_f32(&samples_16k);
-                    return;
+                    if live_replaces_recording() {
+                        return;
+                    }
                 }
 
                 for emitted in vad.push_samples(&samples_16k) {
@@ -614,68 +669,77 @@ fn run_mic_capture_loop(
         }
     };
 
-    let err_fn = |err| eprintln!("[VoiceLog] Mic stream error: {err}");
+    if let Some(samples) = test_mic {
+        let _ = tx_ready.send(Ok(()));
+        play_test_mic(&samples, &stop_flag, handle_f32);
+    } else {
+        let err_fn = |err| eprintln!("[VoiceLog] Mic stream error: {err}");
 
-    let stream = match sample_format {
-        SampleFormat::F32 => device.build_input_stream(
-            &stream_config,
-            move |data: &[f32], _| handle_f32(data),
-            err_fn,
-            None,
-        ),
-        SampleFormat::I16 => device.build_input_stream(
-            &stream_config,
-            move |data: &[i16], _| {
-                let converted: Vec<f32> = data.iter().map(|&s| s as f32 / i16::MAX as f32).collect();
-                handle_f32(&converted);
-            },
-            err_fn,
-            None,
-        ),
-        SampleFormat::U16 => device.build_input_stream(
-            &stream_config,
-            move |data: &[u16], _| {
-                let converted: Vec<f32> = data
-                    .iter()
-                    .map(|&s| (s as f32 / u16::MAX as f32) * 2.0 - 1.0)
-                    .collect();
-                handle_f32(&converted);
-            },
-            err_fn,
-            None,
-        ),
-        other => {
-            let msg = format!("Unsupported mic sample format: {other:?}");
-            let _ = tx_ready.send(Err(msg.clone()));
-            return Err(msg);
+        let stream = match sample_format {
+            SampleFormat::F32 => device.build_input_stream(
+                &stream_config,
+                move |data: &[f32], _| handle_f32(data),
+                err_fn,
+                None,
+            ),
+            SampleFormat::I16 => device.build_input_stream(
+                &stream_config,
+                move |data: &[i16], _| {
+                    let converted: Vec<f32> = data.iter().map(|&s| s as f32 / i16::MAX as f32).collect();
+                    handle_f32(&converted);
+                },
+                err_fn,
+                None,
+            ),
+            SampleFormat::U16 => device.build_input_stream(
+                &stream_config,
+                move |data: &[u16], _| {
+                    let converted: Vec<f32> = data
+                        .iter()
+                        .map(|&s| (s as f32 / u16::MAX as f32) * 2.0 - 1.0)
+                        .collect();
+                    handle_f32(&converted);
+                },
+                err_fn,
+                None,
+            ),
+            other => {
+                let msg = format!("Unsupported mic sample format: {other:?}");
+                let _ = tx_ready.send(Err(msg.clone()));
+                return Err(msg);
+            }
         }
+        .map_err(|e| {
+            let msg = format!("Failed opening microphone stream: {e}");
+            let _ = tx_ready.send(Err(msg.clone()));
+            msg
+        })?;
+
+        stream.play().map_err(|e| {
+            let msg = format!("Failed starting microphone stream: {e}");
+            let _ = tx_ready.send(Err(msg.clone()));
+            msg
+        })?;
+
+        let _ = tx_ready.send(Ok(()));
+
+        while !stop_flag.load(Ordering::Relaxed) {
+            thread::sleep(Duration::from_millis(50));
+        }
+
+        drop(stream);
     }
-    .map_err(|e| {
-        let msg = format!("Failed opening microphone stream: {e}");
-        let _ = tx_ready.send(Err(msg.clone()));
-        msg
-    })?;
-
-    stream.play().map_err(|e| {
-        let msg = format!("Failed starting microphone stream: {e}");
-        let _ = tx_ready.send(Err(msg.clone()));
-        msg
-    })?;
-
-    let _ = tx_ready.send(Ok(()));
-
-    while !stop_flag.load(Ordering::Relaxed) {
-        thread::sleep(Duration::from_millis(50));
-    }
-
-    drop(stream);
 
     // Flush remaining speech when recording stops
     if let Ok(mut guard) = state.lock() {
         let (_resampler, vad, chunk_idx, live_emitter) = &mut *guard;
         if let Some(emitter) = live_emitter.as_mut() {
             emitter.flush();
-        } else if let Some(emitted) = vad.flush() {
+        }
+        if live_emitter.is_some() && live_replaces_recording() {
+            return Ok(());
+        }
+        if let Some(emitted) = vad.flush() {
             let now_ms = chrono::Utc::now().timestamp_millis();
             let dur_sec = (emitted.end_offset_sec - emitted.start_offset_sec).max(0.5);
             let elapsed_end = ((now_ms - session_start_ms) as f64 / 1000.0).max(dur_sec);
@@ -710,8 +774,7 @@ fn run_mic_capture_loop(
 fn run_dictation_capture_loop(
     app: AppHandle,
     stop_flag: Arc<AtomicBool>,
-    chunker: Arc<Mutex<DictationStreamChunker>>,
-    streamed_chunks: Arc<AtomicU32>,
+    heard: Arc<Mutex<DictationAudio>>,
     tx_ready: std::sync::mpsc::Sender<Result<(), String>>,
 ) -> Result<(), String> {
     let host = cpal::default_host();
@@ -730,8 +793,11 @@ fn run_dictation_capture_loop(
         msg
     })?;
 
-    let sample_rate = config.sample_rate().0;
-    let channels = config.channels() as usize;
+    let test_mic = test_mic();
+    let (sample_rate, channels) = match test_mic {
+        Some(_) => (16_000, 1),
+        None => (config.sample_rate().0, config.channels() as usize),
+    };
     let sample_format = config.sample_format();
     let stream_config: cpal::StreamConfig = config.into();
 
@@ -739,8 +805,7 @@ fn run_dictation_capture_loop(
 
     let push_f32 = {
         let resampler = Arc::clone(&resampler);
-        let chunker = Arc::clone(&chunker);
-        let streamed_chunks = Arc::clone(&streamed_chunks);
+        let heard = Arc::clone(&heard);
         let app = app.clone();
         move |interleaved: &[f32]| {
             let mono = match resampler.lock() {
@@ -750,34 +815,24 @@ fn run_dictation_capture_loop(
             if mono.is_empty() {
                 return;
             }
-            let ready_chunks = match chunker.lock() {
-                Ok(mut ch) => ch.push_samples(&mono),
+            let level = compute_rms(&mono);
+            show_dictation_level(level);
+            let frames = match heard.lock() {
+                Ok(mut h) => h.push(&mono, level),
                 Err(_) => return,
             };
-
-            // Emit pause-detected chunks IMMEDIATELY while speaking so STT runs in parallel!
-            for chunk in ready_chunks {
-                let app_clone = app.clone();
-                let counter = Arc::clone(&streamed_chunks);
-                thread::spawn(move || {
-                    if let Ok(wav_bytes) = encode_wav_16k_mono_bytes(&chunk.samples) {
-                        let base64_wav =
-                            base64::engine::general_purpose::STANDARD.encode(wav_bytes);
-                        counter.fetch_add(1, Ordering::Relaxed);
-                        let _ = app_clone.emit(
-                            "dictation-chunk",
-                            DictationChunkEvent {
-                                index: chunk.index,
-                                base64_wav,
-                                mime_type: "audio/wav".to_string(),
-                                duration_sec: chunk.duration_sec,
-                            },
-                        );
-                    }
-                });
+            for pcm in frames {
+                let pcm16_base64 = base64::engine::general_purpose::STANDARD.encode(pcm);
+                let _ = app.emit("dictation-pcm", DictationPcmEvent { pcm16_base64 });
             }
         }
     };
+
+    if let Some(samples) = test_mic {
+        let _ = tx_ready.send(Ok(()));
+        play_test_mic(&samples, &stop_flag, push_f32);
+        return Ok(());
+    }
 
     let err_fn = |err| eprintln!("[VoiceLog] Dictation mic error: {err}");
 

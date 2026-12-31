@@ -14,6 +14,7 @@ import android.media.AudioDeviceInfo;
 import android.media.AudioFormat;
 import android.media.AudioManager;
 import android.media.AudioRecord;
+import android.media.AudioRecordingConfiguration;
 import android.media.MediaRecorder;
 import android.media.audiofx.AutomaticGainControl;
 import android.media.audiofx.NoiseSuppressor;
@@ -54,8 +55,6 @@ public class VoiceLogRecordingService extends Service {
     private static final int NOTIFICATION_ID = 4201;
     private static final int SAMPLE_RATE = 16000;
     private static final int FRAME_SAMPLES = 320; // 20 ms
-    private static final double MIN_SPEECH_RMS_FLOOR = 52.0; // Catches quiet far-field speakers (3-4m away)
-    private static final double MAX_SPEECH_RMS_CEIL = 260.0;
     private static final double AGC_TARGET_RMS = 3400.0; // Crisp balanced loudness for near + far speakers
     private static final double AGC_MAX_GAIN = 7.5; // Up to +17.5 dB boost for far-field voices
     private static final int MIN_SPEECH_FRAMES = 10; // >= 200 ms speech required to save chunk
@@ -67,10 +66,13 @@ public class VoiceLogRecordingService extends Service {
         void onLivePcmFrame(String speaker, String pcm16Base64, double offsetSec, double durationSec);
         void onDeviceChanged(String activeInputName, boolean isBluetooth, int channelCount, String routingMode);
         void onRecordingStopped(String sessionId);
+        /** "busy" = the microphone cannot be opened, "muted" = Android gives us silence, "" = fine. */
+        void onMicProblem(String problem);
     }
 
     private static volatile ServiceEventListener listener;
     private static volatile boolean serviceRunning = false;
+    private static volatile String micProblem = "";
     private static volatile String activeSessionIdStatic = null;
     private static volatile boolean holdingCommunicationMode = false;
 
@@ -118,7 +120,7 @@ public class VoiceLogRecordingService extends Service {
     public void onCreate() {
         super.onCreate();
         audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
-        queueDb = new VoiceLogQueueDb(this);
+        queueDb = VoiceLogQueueDb.get(this);
         createNotificationChannel();
         registerAudioDeviceWatcher();
     }
@@ -336,8 +338,31 @@ public class VoiceLogRecordingService extends Service {
         }
     }
 
+    /** During calls Android may hand every other app pure silence instead of the microphone. */
+    private static boolean isMutedByAndroid(AudioRecord recorder) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false;
+        try {
+            AudioRecordingConfiguration cfg = recorder.getActiveRecordingConfiguration();
+            return cfg != null && cfg.isClientSilenced();
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private void setMicProblem(String problem) {
+        if (problem.equals(micProblem)) return;
+        micProblem = problem;
+        notifyDeviceStatus();
+        ServiceEventListener l = listener;
+        if (l != null) l.onMicProblem(problem);
+    }
+
     private void notifyDeviceStatus() {
-        String notifText = "call_speaker".equals(currentRoutingMode)
+        String notifText = "muted".equals(micProblem)
+            ? "Not hearing anything: another app or call is using the microphone"
+            : "busy".equals(micProblem)
+            ? "Microphone is busy in another app. Trying again…"
+            : "call_speaker".equals(currentRoutingMode)
             ? "Recording call · Keep speakerphone on to hear both sides"
             : "Recording your meeting · Safe if screen locks";
         updateNotification(notifText);
@@ -430,7 +455,9 @@ public class VoiceLogRecordingService extends Service {
             final double baseOffsetSec = currentInitialOffsetSec;
             final int journalFlushIntervalSamples = 5 * SAMPLE_RATE; // Flush every 5s to disk for power-off safety
             final int preRollCapacity = 25 * FRAME_SAMPLES; // 500 ms pre-roll so word starts are never clipped
-            final int maxInternalSilenceFrames = 45; // 900 ms max internal pause kept; longer silences are stripped
+            // Pauses inside a part are kept, so every word stays at its true time. A part always ends
+            // after 4 s of silence, and all but the first 900 ms of that is cut off when it is saved.
+            final int keptTrailingSilenceFrames = 45;
 
             short[] preRollBuf = new short[preRollCapacity];
             int preRollLen = 0;
@@ -460,20 +487,45 @@ public class VoiceLogRecordingService extends Service {
             final double[] hpFrame = new double[FRAME_SAMPLES];
             double hpPrevX = 0.0;
             double hpPrevY = 0.0;
-            double noiseFloorRms = 85.0;
+            final SpeechDetector speechDetector = new SpeechDetector();
             double agcGain = 1.5;
             double smoothWeightL = 0.5;
 
             while (running.get()) {
                 reopenRequested.set(false);
+                // Reopening can take a while, so save what was heard before the break as its own part
+                if (chunkLen > 0) {
+                    if (speechFramesInChunk >= MIN_SPEECH_FRAMES && chunkLen >= SAMPLE_RATE / 2) {
+                        persistChunk(
+                            chunkIndex++,
+                            sessionStartMs,
+                            baseOffsetSec,
+                            chunkStartSample,
+                            totalSamplesSeen,
+                            Arrays.copyOf(chunkBuf, chunkLen)
+                        );
+                        emittedInRun++;
+                    }
+                    queueDb.clearJournal();
+                    chunkLen = 0;
+                    journalFlushedLen = 0;
+                    speechFramesInChunk = 0;
+                    consecutiveSilenceFrames = 0;
+                }
                 clearBluetoothRouting();
                 boolean usingBt = configureBluetoothRoutingIfPresent();
                 AudioRecord recorder = openBestAudioRecord(usingBt);
                 if (recorder == null) {
-                    running.set(false);
-                    serviceRunning = false;
-                    stopSelf();
-                    return;
+                    // Another app holds the microphone. Say so and keep trying: stopping quietly here
+                    // would leave the app showing "Recording" while nothing is captured.
+                    long waitStart = System.currentTimeMillis();
+                    setMicProblem("busy");
+                    try {
+                        Thread.sleep(2000);
+                    } catch (InterruptedException ignored) {
+                    }
+                    totalSamplesSeen += (System.currentTimeMillis() - waitStart) * SAMPLE_RATE / 1000;
+                    continue;
                 }
 
                 AutomaticGainControl agc = null;
@@ -493,7 +545,11 @@ public class VoiceLogRecordingService extends Service {
                 }
 
                 notifyDeviceStatus();
-                recorder.startRecording();
+                try {
+                    recorder.startRecording();
+                } catch (IllegalStateException ignored) {
+                    // The read below fails and reopens the microphone
+                }
 
                 // Primer flush for Bluetooth SCO/BLE handshake stability (avoids first-second garbage)
                 if (usingBt) {
@@ -507,9 +563,32 @@ public class VoiceLogRecordingService extends Service {
                 final int channels = activeChannelCount;
                 final short[] rawFrame = new short[FRAME_SAMPLES * channels];
 
+                int failedReads = 0;
+                long failingSinceMs = 0;
+                long lastMuteCheckMs = 0;
                 while (running.get() && !reopenRequested.get()) {
                     int read = recorder.read(rawFrame, 0, rawFrame.length);
-                    if (read <= 0 || (!isCallMode && pausedForPhoneCall.get())) {
+                    if (read < 0) {
+                        // The microphone connection died. Reading again never recovers, so open it afresh.
+                        if (failedReads++ == 0) failingSinceMs = System.currentTimeMillis();
+                        try {
+                            Thread.sleep(100);
+                        } catch (InterruptedException ignored) {
+                        }
+                        if (failedReads >= 5) {
+                            setMicProblem("busy");
+                            totalSamplesSeen += (System.currentTimeMillis() - failingSinceMs) * SAMPLE_RATE / 1000;
+                            break;
+                        }
+                        continue;
+                    }
+                    if (failedReads > 0 && read > 0) failedReads = 0;
+                    long checkNow = System.currentTimeMillis();
+                    if (checkNow - lastMuteCheckMs >= 1000) {
+                        lastMuteCheckMs = checkNow;
+                        setMicProblem(isMutedByAndroid(recorder) ? "muted" : "");
+                    }
+                    if (read == 0 || (!isCallMode && pausedForPhoneCall.get())) {
                         continue;
                     }
 
@@ -551,18 +630,8 @@ public class VoiceLogRecordingService extends Service {
                     }
                     double rawRms = Math.sqrt(sumSq / Math.max(1, monoCount));
 
-                    // 3. Adaptive room noise-floor VAD (captures quiet far-field speakers while skipping silence)
-                    double speechThreshold = Math.max(
-                        MIN_SPEECH_RMS_FLOOR,
-                        Math.min(MAX_SPEECH_RMS_CEIL, noiseFloorRms * 2.15)
-                    );
-                    boolean isSpeech = rawRms >= speechThreshold;
-                    if (!isSpeech || rawRms < noiseFloorRms * 1.4) {
-                        noiseFloorRms = Math.max(
-                            22.0,
-                            Math.min(240.0, noiseFloorRms * 0.96 + rawRms * 0.04)
-                        );
-                    }
+                    // 3. Skip silence, judged against this room's own background level
+                    boolean isSpeech = speechDetector.isSpeech(rawRms);
 
                     // 4. Real-time soft-knee AGC (boosts far speakers up to +17.5 dB, never clips close speakers)
                     if (isSpeech) {
@@ -719,12 +788,9 @@ public class VoiceLogRecordingService extends Service {
                         chunkLen += copyLen;
                     } else {
                         consecutiveSilenceFrames++;
-                        // Keep short natural pauses (<= 900ms) for Whisper punctuation; drop dead air to save credits!
-                        if (consecutiveSilenceFrames <= maxInternalSilenceFrames) {
-                            int copyLen = Math.min(monoCount, chunkBuf.length - chunkLen);
-                            System.arraycopy(monoFrame, 0, chunkBuf, chunkLen, copyLen);
-                            chunkLen += copyLen;
-                        }
+                        int copyLen = Math.min(monoCount, chunkBuf.length - chunkLen);
+                        System.arraycopy(monoFrame, 0, chunkBuf, chunkLen, copyLen);
+                        chunkLen += copyLen;
                     }
                     totalSamplesSeen += monoCount;
 
@@ -745,20 +811,21 @@ public class VoiceLogRecordingService extends Service {
                         journalFlushedLen = chunkLen;
                     }
 
-                    int activeMinSnap = (emittedInRun < 6 && currentChunkDurationSec <= 20)
-                        ? firstChunkSnapSamples
-                        : minSnapSamples;
-                    int activeMaxSamples = (emittedInRun < 4 && currentChunkDurationSec <= 20)
-                        ? Math.min(maxSamples, 6 * SAMPLE_RATE) // Snappy ~5–6s early chunks so 2 parallel keys finish fast!
-                        : maxSamples;
+                    // Only the very first part is short, so text shows up soon after pressing Record
+                    int activeMinSnap = emittedInRun == 0 ? firstChunkSnapSamples : minSnapSamples;
                     boolean snapAtPause = chunkLen >= activeMinSnap && consecutiveSilenceFrames >= PAUSE_SILENCE_FRAMES;
                     boolean hitTargetQuiet = chunkLen >= targetSamples && consecutiveSilenceFrames >= 8;
                     boolean longSilenceFlush = speechFramesInChunk >= MIN_SPEECH_FRAMES
-                        && chunkLen >= SAMPLE_RATE * 2
-                        && consecutiveSilenceFrames >= 75; // 1.5s silence after >=2s speech flushes immediately!
-                    boolean hitHardMax = chunkLen >= activeMaxSamples;
+                        // Very short chunks hold too little of each voice to tell speakers apart and
+                        // waste free requests, so wait for 10 s of audio or 4 s of silence.
+                        && ((chunkLen >= Math.min(10 * SAMPLE_RATE, targetSamples / 2) && consecutiveSilenceFrames >= 75)
+                            || consecutiveSilenceFrames >= 200);
+                    boolean hitHardMax = chunkLen >= maxSamples;
 
                     if (snapAtPause || hitTargetQuiet || longSilenceFlush || hitHardMax) {
+                        if (consecutiveSilenceFrames > keptTrailingSilenceFrames) {
+                            chunkLen = Math.max(0, chunkLen - (consecutiveSilenceFrames - keptTrailingSilenceFrames) * FRAME_SAMPLES);
+                        }
                         if (speechFramesInChunk >= MIN_SPEECH_FRAMES && chunkLen >= SAMPLE_RATE / 2) {
                             persistChunk(
                                 chunkIndex++,
@@ -803,8 +870,12 @@ public class VoiceLogRecordingService extends Service {
 
             serviceRunning = false;
             activeSessionIdStatic = null;
+            micProblem = "";
             ServiceEventListener l = listener;
-            if (l != null) l.onAudioLevels(0.0);
+            if (l != null) {
+                l.onAudioLevels(0.0);
+                l.onMicProblem("");
+            }
         }, "fennec-android-audio");
 
         captureThread.start();

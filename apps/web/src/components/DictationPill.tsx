@@ -5,6 +5,9 @@ import {
   type DesktopMeetingDetectedEvent,
   type DictationPillState,
 } from "../adapters/desktopBridge";
+import { isQuiet, onQuietCall, quietCall } from "../adapters/quietCalls";
+
+const ASK_FOR_MS = 20_000;
 
 function formatClock(sec: number): string {
   const m = Math.floor(sec / 60);
@@ -47,11 +50,12 @@ export function DictationPill() {
         if (next.isRecording) setDetectedMeeting(null);
       }),
       desktopBridge.onMeetingDetected((ev) => {
-        setDetectedMeeting(ev);
+        if (!isQuiet(ev.appName)) setDetectedMeeting(ev);
       }),
       desktopBridge.onMeetingEnded(() => {
         setDetectedMeeting(null);
       }),
+      Promise.resolve(onQuietCall(() => setDetectedMeeting(null))),
     ])
       .then((fns) => {
         if (cancelled) fns.forEach((f) => f());
@@ -64,6 +68,13 @@ export function DictationPill() {
       unsubs.forEach((f) => f());
     };
   }, []);
+
+  // Nobody answers after a while, so stop covering the screen. The home page still offers it.
+  useEffect(() => {
+    if (!detectedMeeting) return;
+    const timer = window.setTimeout(() => setDetectedMeeting(null), ASK_FOR_MS);
+    return () => window.clearTimeout(timer);
+  }, [detectedMeeting]);
 
   // Show the floating panel ONLY when dictating, recording, or alerting a detected call.
   // When idle, hide the native window completely so it never obstructs screen corners!
@@ -81,7 +92,7 @@ export function DictationPill() {
     } else if (dictState.state === "done" || dictState.state === "error") {
       desktopBridge.setCornerOrbLayout(192, 44, false).catch(() => {});
     } else if (detectedMeeting && !recording.isRecording) {
-      desktopBridge.setCornerOrbLayout(316, 46, false).catch(() => {});
+      desktopBridge.setCornerOrbLayout(316, 50, false).catch(() => {});
     } else if (recording.isRecording) {
       desktopBridge.setCornerOrbLayout(188, 44, false).catch(() => {});
     } else {
@@ -278,11 +289,15 @@ export function DictationPill() {
             </button>
             <button
               type="button"
-              onClick={() => setDetectedMeeting(null)}
-              className="btn-tactile rounded-full p-1.5 text-[#8E8B85] hover:bg-white/[0.1] hover:text-white"
-              title="Dismiss"
+              onClick={() => {
+                quietCall(detectedMeeting.appName);
+                setDetectedMeeting(null);
+              }}
+              className="btn-tactile -mr-2.5 flex h-9 w-9 items-center justify-center rounded-full text-[#C8C4BC] hover:bg-white/[0.12] hover:text-white"
+              aria-label="Close and don't ask again during this call"
+              title="Don't ask again during this call"
             >
-              <X className="h-3 w-3" />
+              <X className="h-4 w-4" />
             </button>
           </div>
         </div>

@@ -2,6 +2,7 @@ import type { SpeakerChannel } from "../types.js";
 import { uint8ArrayToBase64 } from "./base64.js";
 import { geminiKeyPool } from "./geminiKeyPool.js";
 import { normalizeTranscriptText } from "./prompts.js";
+import { SpeechBreaks } from "./speechBreaks.js";
 
 const GEMINI_LIVE_WS_BASE =
   "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
@@ -144,6 +145,7 @@ export class GeminiTranscribeLiveSession {
   private idleCommitTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectAttempts = 0;
 
+  private readonly breaks = new SpeechBreaks();
   private pendingFrames: BufferedPcmFrame[] = [];
   private fallbackFrames: BufferedPcmFrame[] = [];
   private currentAudioOffsetSec = 0;
@@ -289,6 +291,10 @@ export class GeminiTranscribeLiveSession {
           },
         })
       );
+      // Without this the service closes the connection after about 15 seconds of steady talking
+      if (this.breaks.push(base64ToUint8Array(pcm16Base64))) {
+        this.ws.send(JSON.stringify({ realtimeInput: { audioStreamEnd: true } }));
+      }
     } catch {
       // onclose/onerror will trigger clean reconnect
     }

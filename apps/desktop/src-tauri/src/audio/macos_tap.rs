@@ -11,7 +11,11 @@ use crate::audio::vad_chunker::{compute_rms, VadChunker};
 use crate::audio::LivePcmEmitter;
 use crate::queue::{ChunkQueueDb, QueuedChunkMeta};
 
+// The build folder path contains the developer's username, so it must stay out of released apps
+#[cfg(debug_assertions)]
 const DEV_HELPER_PATH: &str = env!("VOICELOG_SYSAUDIO_HELPER");
+#[cfg(not(debug_assertions))]
+const DEV_HELPER_PATH: &str = "voicelog-sysaudio-tap";
 
 /// Resolves the compiled Swift Core Audio tap helper cleanly for BOTH
 /// standalone `.app` bundles (`VoiceLog.app/Contents/MacOS/voicelog-sysaudio-tap`)
@@ -110,7 +114,9 @@ impl MacSystemAudioTapHandle {
                             if let Ok(mut em) = emitter.lock() {
                                 em.push_f32(&samples);
                             }
-                            continue;
+                            if super::live_replaces_recording() {
+                                continue;
+                            }
                         }
 
                         for emitted in vad.push_samples(&samples) {
@@ -157,7 +163,11 @@ impl MacSystemAudioTapHandle {
                 if let Ok(mut em) = emitter.lock() {
                     em.flush();
                 }
-            } else if let Some(emitted) = vad.flush() {
+            }
+            if live_emitter.is_some() && super::live_replaces_recording() {
+                return;
+            }
+            if let Some(emitted) = vad.flush() {
                 let now_ms = chrono::Utc::now().timestamp_millis();
                 let dur_sec = (emitted.end_offset_sec - emitted.start_offset_sec).max(0.5);
                 let elapsed_end = ((now_ms - session_start_ms) as f64 / 1000.0).max(dur_sec);

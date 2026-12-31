@@ -2,7 +2,9 @@ mod audio;
 mod dictation;
 mod export;
 mod google_auth;
+mod meeting_files;
 mod queue;
+mod updates;
 #[cfg(target_os = "windows")]
 mod windows_native;
 
@@ -48,154 +50,8 @@ struct DictationStatusEvent {
     message: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct BenchmarkPreChunk {
-    index: u32,
-    base64_wav: String,
-    duration_sec: f64,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct SampleSpeechBenchmarkPayload {
-    spoken_script: String,
-    total_duration_sec: f64,
-    raw_wav_base64: String,
-    pre_chunks: Vec<BenchmarkPreChunk>,
-    tail_wav_base64: String,
-    tail_duration_sec: f64,
-    meeting_chunks_count: usize,
-    local_dsp_ms: u64,
-}
-
-#[cfg(not(target_os = "macos"))]
-#[tauri::command]
-fn generate_sample_speech_benchmark(
-    _duration_sec: Option<u32>,
-) -> Result<SampleSpeechBenchmarkPayload, String> {
-    Err("Auto speech synthesis benchmark uses macOS say; dictate live using the button above.".to_string())
-}
-
-#[cfg(target_os = "macos")]
-#[tauri::command]
-fn generate_sample_speech_benchmark(
-    duration_sec: Option<u32>,
-) -> Result<SampleSpeechBenchmarkPayload, String> {
-    use base64::Engine;
-    use std::time::Instant;
-
-    let target_sec = duration_sec.unwrap_or(10);
-    let (spoken_script, display_script) = if target_sec >= 90 {
-        let base_spoken = "Hey team, let us review the full product roadmap for our personal voice recorder and meeting lifelog. [[slnc 420]] First, on macOS, the native Core Audio tap records both my microphone and everyone else on the call on separate channels without using much CPU. [[slnc 420]] Second, whenever internet drops, compressed speech chunks queue safely in local SQLite on desktop or IndexedDB on mobile, and raw audio files delete automatically the moment transcription succeeds. [[slnc 420]] Third, let us schedule the Windows WASAPI testing for Tuesday at three PM. Actually make it Wednesday at four PM instead so we finish all macOS benchmarks first. [[slnc 420]] Fourth, for mixed English, Hindi, and Telugu conversations, Romanized output keeps technical terms readable while preserving natural phrasing. [[slnc 420]] Finally, once Firebase Spark sync is linked, every meeting brief, action item, and searchable transcript stays available across desktop, web, and Android at zero monthly cost. [[slnc 420]] ";
-        let full_spoken = format!(
-            "{base_spoken}Let us double check the latency numbers across a two minute monologue. [[slnc 420]] {base_spoken}Please share the updated deployment checklist and action items before five PM today."
-        );
-        let full_display = full_spoken.replace(" [[slnc 420]]", "");
-        (full_spoken, full_display)
-    } else {
-        let s = "Hey team, tomorrow morning at ten, let us finalize the Firebase sync. [[slnc 420]] Actually make it eleven AM instead, because we need to test Android first. [[slnc 420]] Please share the summary before five PM.".to_string();
-        let d = s.replace(" [[slnc 420]]", "");
-        (s, d)
-    };
-
-    let tmp_id = uuid::Uuid::new_v4();
-    let aiff_path = std::env::temp_dir().join(format!("vl_bench_{tmp_id}.aiff"));
-    let wav_path = std::env::temp_dir().join(format!("vl_bench_{tmp_id}.wav"));
-
-    #[cfg(target_os = "macos")]
-    {
-        let rate = if target_sec >= 90 { "170" } else { "195" };
-        let s1 = std::process::Command::new("say")
-            .args(["-r", rate, "-o", aiff_path.to_str().unwrap(), &spoken_script])
-            .status()
-            .map_err(|e| format!("Failed invoking macOS say: {e}"))?;
-        if !s1.success() {
-            return Err("macOS say command failed to synthesize sample speech.".to_string());
-        }
-        let s2 = std::process::Command::new("afconvert")
-            .args([
-                "-f",
-                "WAVE",
-                "-d",
-                "LEI16@16000",
-                "-c",
-                "1",
-                aiff_path.to_str().unwrap(),
-                wav_path.to_str().unwrap(),
-            ])
-            .status()
-            .map_err(|e| format!("Failed invoking afconvert: {e}"))?;
-        let _ = std::fs::remove_file(&aiff_path);
-        if !s2.success() {
-            return Err("afconvert failed converting sample speech to 16 kHz WAV.".to_string());
-        }
-    }
-
-    let raw_bytes = std::fs::read(&wav_path)
-        .map_err(|e| format!("Failed reading synthesized WAV: {e}"))?;
-    let mut reader = hound::WavReader::open(&wav_path)
-        .map_err(|e| format!("Failed parsing synthesized WAV: {e}"))?;
-    let mut samples: Vec<f32> = reader
-        .samples::<i16>()
-        .filter_map(|s| s.ok())
-        .map(|s| s as f32 / i16::MAX as f32)
-        .collect();
-    let _ = std::fs::remove_file(&wav_path);
-
-    let trimmed_full = crate::audio::vad_chunker::trim_silence(&samples, 0.0055);
-    if !trimmed_full.is_empty() {
-        samples = trimmed_full.to_vec();
-    }
-
-    let total_duration_sec = samples.len() as f64 / 16_000.0;
-    let t0 = Instant::now();
-    let mut chunker = crate::audio::vad_chunker::DictationStreamChunker::new();
-    let emitted = chunker.push_samples(&samples);
-    let tail = chunker.flush();
-    let local_dsp_ms = t0.elapsed().as_millis() as u64;
-
-    // Also measure how Meeting VadChunker(60) chunks the exact same speech
-    let mut meeting_vad = crate::audio::vad_chunker::VadChunker::new(60);
-    let mut meeting_chunks_count = meeting_vad.push_samples(&samples).len();
-    if meeting_vad.flush().is_some() {
-        meeting_chunks_count += 1;
-    }
-
-    let mut pre_chunks = Vec::new();
-    for ch in emitted {
-        let wav = crate::queue::encode_wav_16k_mono_bytes(&ch.samples)?;
-        pre_chunks.push(BenchmarkPreChunk {
-            index: ch.index,
-            base64_wav: base64::engine::general_purpose::STANDARD.encode(wav),
-            duration_sec: ch.duration_sec,
-        });
-    }
-
-    let (tail_wav_base64, tail_duration_sec) = match tail {
-        Some(t) => {
-            let wav = crate::queue::encode_wav_16k_mono_bytes(&t.samples)?;
-            (
-                base64::engine::general_purpose::STANDARD.encode(wav),
-                t.duration_sec,
-            )
-        }
-        None => (String::new(), 0.0),
-    };
-
-    Ok(SampleSpeechBenchmarkPayload {
-        spoken_script: display_script,
-        total_duration_sec,
-        raw_wav_base64: base64::engine::general_purpose::STANDARD.encode(raw_bytes),
-        pre_chunks,
-        tail_wav_base64,
-        tail_duration_sec,
-        meeting_chunks_count,
-        local_dsp_ms,
-    })
-}
-
-#[tauri::command]
+// Runs off the main thread, so the window stays usable while macOS shows a permission prompt
+#[tauri::command(async)]
 fn start_recording(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -203,6 +59,7 @@ fn start_recording(
     capture_system_audio: bool,
     chunk_duration_sec: u32,
     live_stream: Option<bool>,
+    live_preview: Option<bool>,
     initial_offset_sec: Option<f64>,
     initial_chunk_index: Option<u32>,
 ) -> Result<(), String> {
@@ -213,6 +70,7 @@ fn start_recording(
         capture_system_audio,
         chunk_duration_sec,
         live_stream.unwrap_or(false),
+        live_preview.unwrap_or(false),
         initial_offset_sec.unwrap_or(0.0).max(0.0),
         initial_chunk_index.unwrap_or(0),
     )
@@ -240,30 +98,75 @@ extern "C" {
     fn fennec_set_dictation_trigger(key_code: std::os::raw::c_int, is_modifier: bool, match_iso_grave: bool);
     fn fennec_set_hotkey_capture_paused(paused: bool);
     fn fennec_reset_hotkey_state();
+    fn fennec_set_hands_free(on: bool);
+    fn fennec_stay_responsive();
+    fn fennec_bar_set_callback(cb: extern "C" fn(std::os::raw::c_int));
+    fn fennec_bar_listening(hands_free: bool);
+    fn fennec_bar_working();
+    fn fennec_bar_hide();
+    fn fennec_bar_text(utf8: *const std::os::raw::c_char);
+    fn fennec_bar_message(utf8: *const std::os::raw::c_char, action: *const std::os::raw::c_char, seconds: f64);
 }
 
+/// The voice key was pressed. Runs on a background thread, straight from the keyboard.
 #[cfg(target_os = "macos")]
 extern "C" fn on_macos_hotkey_action(action: std::os::raw::c_int) {
     let Some(app) = HOTKEY_APP_HANDLE.get() else {
         return;
     };
-    let name = match action {
-        1 => "start_hold",
-        2 => {
-            let _ = app.emit(
-                "dictation-status",
-                DictationStatusEvent {
-                    state: "listening".to_string(),
-                    message: Some("Hands-free".to_string()),
-                },
-            );
-            "lock_hands_free"
+    match action {
+        1 => {
+            // The app opens its speech connection while the microphone starts here, so neither waits
+            // for the other.
+            let _ = app.emit("dictation-hotkey-action", "start_hold");
+            let state: State<'_, AppState> = app.state();
+            if let Err(err) = state.audio.start_dictation(app.clone()) {
+                unsafe { fennec_reset_hotkey_state() };
+                bar_message(&err, "", 5.0);
+                let _ = app.emit("dictation-hotkey-action", "cancel");
+            }
         }
-        3 => "stop",
-        4 => "cancel",
-        _ => return,
+        2 => {
+            let _ = app.emit("dictation-hotkey-action", "lock_hands_free");
+        }
+        3 => {
+            let _ = app.emit("dictation-hotkey-action", "stop");
+        }
+        4 => {
+            let _ = app.emit("dictation-hotkey-action", "cancel");
+            let state: State<'_, AppState> = app.state();
+            let _ = state.audio.stop_dictation();
+        }
+        _ => {}
+    }
+}
+
+/// A button on the voice bar was pressed.
+#[cfg(target_os = "macos")]
+extern "C" fn on_bar_button(action: std::os::raw::c_int) {
+    match action {
+        3 => unsafe {
+            fennec_set_hands_free(false);
+            fennec_bar_working();
+        },
+        4 => unsafe {
+            fennec_set_hands_free(false);
+            fennec_bar_hide();
+        },
+        _ => {
+            dictation::prompt_accessibility_permission();
+            return;
+        }
+    }
+    std::thread::spawn(move || on_macos_hotkey_action(action));
+}
+
+#[cfg(target_os = "macos")]
+fn bar_message(text: &str, action: &str, seconds: f64) {
+    let (Ok(text), Ok(action)) = (std::ffi::CString::new(text), std::ffi::CString::new(action)) else {
+        return;
     };
-    let _ = app.emit("dictation-hotkey-action", name);
+    unsafe { fennec_bar_message(text.as_ptr(), action.as_ptr(), seconds) };
 }
 
 /// Parses single-key / modifier triggers handled by native macOS `CGEventTap`
@@ -493,25 +396,51 @@ fn request_cancel_dictation(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn cancel_dictation(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     reset_chord_dictation_state();
     #[cfg(target_os = "macos")]
     unsafe {
         fennec_reset_hotkey_state();
+        fennec_bar_hide();
     }
     #[cfg(target_os = "windows")]
     windows_native::reset_hotkey_state();
     let _ = state.audio.stop_dictation();
-    let _ = app.emit(
-        "dictation-status",
-        DictationStatusEvent {
-            state: "idle".to_string(),
-            message: None,
-        },
-    );
-    hide_corner_orb(&app);
+    show_pill_status(&app, "idle", None);
     Ok(())
+}
+
+/// Shows words while they are being spoken.
+#[tauri::command]
+fn set_dictation_preview(text: String) {
+    #[cfg(target_os = "macos")]
+    if let Ok(text) = std::ffi::CString::new(text) {
+        unsafe { fennec_bar_text(text.as_ptr()) };
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = text;
+}
+
+/// A short note where the voice bar is, for example when there was nothing to type.
+#[tauri::command]
+fn show_dictation_message(app: AppHandle, text: String) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = &app;
+        unsafe { fennec_reset_hotkey_state() };
+        bar_message(&text, "", 3.0);
+    }
+    #[cfg(not(target_os = "macos"))]
+    show_pill_status(&app, "error", Some(text));
+}
+
+/// Windows and Linux draw the voice bar in a small web window; macOS draws it natively.
+fn show_pill_status(app: &AppHandle, state: &str, message: Option<String>) {
+    let _ = app.emit("dictation-status", DictationStatusEvent { state: state.to_string(), message });
+    if state == "idle" && !cfg!(target_os = "macos") {
+        hide_corner_orb(app);
+    }
 }
 
 #[tauri::command]
@@ -559,26 +488,29 @@ fn sync_orb_recording_state(
     Ok(())
 }
 
-#[tauri::command]
-fn start_dictation(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    // Doherty threshold (<50ms): reveal floating capsule immediately before audio device warmup
-    position_corner_orb(&app, 48.0, 128.0, true);
-    let _ = app.emit(
-        "dictation-status",
-        DictationStatusEvent {
-            state: "listening".to_string(),
-            message: Some("Listening…".to_string()),
-        },
-    );
+/// Starts dictation from a button or a key combination. The voice key starts the microphone itself, in
+/// which case this finds it already running.
+#[tauri::command(async)]
+fn start_dictation(app: AppHandle, state: State<'_, AppState>, hands_free: bool) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    if hands_free {
+        unsafe {
+            fennec_set_hands_free(true);
+            fennec_bar_listening(true);
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = hands_free;
+        position_corner_orb(&app, 48.0, 128.0, true);
+        show_pill_status(&app, "listening", Some("Listening…".to_string()));
+    }
     if let Err(err) = state.audio.start_dictation(app.clone()) {
-        let _ = app.emit(
-            "dictation-status",
-            DictationStatusEvent {
-                state: "idle".to_string(),
-                message: None,
-            },
-        );
-        hide_corner_orb(&app);
+        #[cfg(target_os = "macos")]
+        unsafe {
+            fennec_reset_hotkey_state();
+        }
+        show_pill_status(&app, "idle", None);
         return Err(err);
     }
     Ok(())
@@ -586,123 +518,79 @@ fn start_dictation(app: AppHandle, state: State<'_, AppState>) -> Result<(), Str
 
 #[tauri::command]
 fn update_dictation_pill(app: AppHandle, state: String, message: Option<String>) -> Result<(), String> {
-    let is_idle = state == "idle";
-    let _ = app.emit("dictation-status", DictationStatusEvent { state, message });
-    if is_idle {
-        hide_corner_orb(&app);
+    #[cfg(target_os = "macos")]
+    if state == "idle" {
+        unsafe { fennec_bar_hide() };
     }
+    show_pill_status(&app, &state, message);
     Ok(())
 }
 
-#[tauri::command]
-fn stop_dictation(
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> Result<Option<DictationAudioPayload>, String> {
+#[tauri::command(async)]
+fn stop_dictation(app: AppHandle, state: State<'_, AppState>) -> Result<Option<DictationAudioPayload>, String> {
     reset_chord_dictation_state();
     #[cfg(target_os = "macos")]
     unsafe {
         fennec_reset_hotkey_state();
+        fennec_bar_working();
     }
     #[cfg(target_os = "windows")]
     windows_native::reset_hotkey_state();
-    position_corner_orb(&app, 42.0, 82.0, true);
-    let _ = app.emit(
-        "dictation-status",
-        DictationStatusEvent {
-            state: "transcribing".to_string(),
-            message: Some("Polishing…".to_string()),
-        },
-    );
+    #[cfg(not(target_os = "macos"))]
+    {
+        position_corner_orb(&app, 42.0, 82.0, true);
+        show_pill_status(&app, "transcribing", None);
+    }
     let payload = state.audio.stop_dictation()?;
     if payload.is_none() {
-        let _ = app.emit(
-            "dictation-status",
-            DictationStatusEvent {
-                state: "idle".to_string(),
-                message: None,
-            },
-        );
-        hide_corner_orb(&app);
+        #[cfg(target_os = "macos")]
+        unsafe {
+            fennec_bar_hide();
+        }
+        show_pill_status(&app, "idle", None);
     }
     Ok(payload)
 }
 
-#[tauri::command]
+/// Types the text where the cursor is.
+#[tauri::command(async)]
 fn inject_dictated_text(app: AppHandle, text: String) -> Result<InjectDictationResult, String> {
-    // Only reject when macOS positively confirms a non-editable element (e.g. Desktop / Button).
-    // Forgiving for Chromium/Electron editors (Chrome, Discord, WhatsApp, Cursor, Slack, Notion).
-    if dictation::is_text_input_focused() == Some(false) {
-        let _ = dictation::write_clipboard_text(&text);
-        position_corner_orb(&app, 372.0, 174.0, false);
-        let _ = app.emit(
-            "dictation-status",
-            DictationStatusEvent {
-                state: "no_textbox".to_string(),
-                message: Some(text),
-            },
-        );
-        return Ok(InjectDictationResult {
-            inserted: false,
-            no_textbox: true,
-            needs_accessibility: false,
-            inject_ms: 0,
+    let started = Instant::now();
+    let outcome = dictation::insert_text(&text);
+    let inserted = outcome == Ok(dictation::Insert::Pasted);
+    let needs_accessibility = outcome == Ok(dictation::Insert::NeedsAccessibility);
+
+    #[cfg(target_os = "macos")]
+    {
+        let _ = &app;
+        match &outcome {
+            Ok(dictation::Insert::Pasted) => unsafe { fennec_bar_hide() },
+            Ok(dictation::Insert::NeedsAccessibility) => {
+                bar_message("Copied. Let Fennec type for you:", "Allow", 12.0)
+            }
+            _ => bar_message("Copied. Press ⌘V where you want it.", "", 4.0),
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    if inserted {
+        position_corner_orb(&app, 188.0, 44.0, false);
+        show_pill_status(&app, "done", Some("Inserted".to_string()));
+        let app = app.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(700));
+            show_pill_status(&app, "idle", None);
         });
+    } else {
+        position_corner_orb(&app, 372.0, 174.0, false);
+        show_pill_status(&app, "no_textbox", Some(text));
     }
 
-    let result = dictation::inject_text_at_cursor(&text);
-    match &result {
-        Ok(ms) => {
-            position_corner_orb(&app, 188.0, 44.0, false);
-            let _ = app.emit(
-                "dictation-status",
-                DictationStatusEvent {
-                    state: "done".to_string(),
-                    message: Some(format!("Inserted · {ms}ms")),
-                },
-            );
-            let app_clone = app.clone();
-            std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_millis(950));
-                let _ = app_clone.emit(
-                    "dictation-status",
-                    DictationStatusEvent {
-                        state: "idle".to_string(),
-                        message: None,
-                    },
-                );
-                hide_corner_orb(&app_clone);
-            });
-            Ok(InjectDictationResult {
-                inserted: true,
-                no_textbox: false,
-                needs_accessibility: false,
-                inject_ms: *ms,
-            })
-        }
-        Err(err) => {
-            let needs_ax = err == "accessibility_required";
-            let _ = dictation::write_clipboard_text(&text);
-            position_corner_orb(&app, 384.0, 186.0, false);
-            let _ = app.emit(
-                "dictation-status",
-                DictationStatusEvent {
-                    state: if needs_ax {
-                        "needs_accessibility".to_string()
-                    } else {
-                        "no_textbox".to_string()
-                    },
-                    message: Some(text),
-                },
-            );
-            Ok(InjectDictationResult {
-                inserted: false,
-                no_textbox: !needs_ax,
-                needs_accessibility: needs_ax,
-                inject_ms: 0,
-            })
-        }
-    }
+    Ok(InjectDictationResult {
+        inserted,
+        no_textbox: !inserted && !needs_accessibility,
+        needs_accessibility,
+        inject_ms: started.elapsed().as_millis() as u64,
+    })
 }
 
 #[tauri::command]
@@ -725,8 +613,154 @@ fn complete_chunk(
     state: State<'_, AppState>,
     chunk_id: String,
     delete_audio: bool,
+    keep_audio: Option<bool>,
 ) -> Result<(), String> {
+    if keep_audio.unwrap_or(false) {
+        return state.queue.complete_chunk_keeping_audio(&chunk_id);
+    }
     state.queue.complete_chunk(&chunk_id, delete_audio)
+}
+
+fn raw_body(request: &tauri::ipc::Request<'_>) -> Result<Vec<u8>, String> {
+    match request.body() {
+        tauri::ipc::InvokeBody::Raw(bytes) => Ok(bytes.clone()),
+        tauri::ipc::InvokeBody::Json(value) => {
+            serde_json::from_value(value.clone()).map_err(|e| format!("Expected file bytes: {e}"))
+        }
+    }
+}
+
+/// Header values are percent-encoded because meeting titles can contain any language.
+fn header_text(request: &tauri::ipc::Request<'_>, name: &str) -> Result<String, String> {
+    let raw = request
+        .headers()
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| format!("Missing {name}."))?;
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = (bytes[i] == b'%')
+            .then(|| raw.get(i + 1..i + 3))
+            .flatten()
+            .and_then(|h| u8::from_str_radix(h, 16).ok());
+        match hex {
+            Some(b) => {
+                out.push(b);
+                i += 3;
+            }
+            None => {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).map_err(|_| format!("Invalid {name}."))
+}
+
+/// Saves a file to Downloads in parts. The first call (no `x-path`) creates it and returns its path.
+#[tauri::command]
+fn save_download_part(app: AppHandle, request: tauri::ipc::Request<'_>) -> Result<String, String> {
+    let bytes = raw_body(&request)?;
+    let dir = app
+        .path()
+        .download_dir()
+        .map_err(|e| format!("Could not find your Downloads folder: {e}"))?;
+    let path = match header_text(&request, "x-path") {
+        Ok(existing) => {
+            let path = std::path::PathBuf::from(existing);
+            if path.parent() != Some(dir.as_path()) {
+                return Err("Downloads can only be saved to the Downloads folder.".to_string());
+            }
+            meeting_files::append(&path, &bytes, false)?;
+            path
+        }
+        Err(_) => {
+            let path = meeting_files::unique_path(&dir, &header_text(&request, "x-name")?)?;
+            meeting_files::append(&path, &bytes, true)?;
+            path
+        }
+    };
+    Ok(path.to_string_lossy().to_string())
+}
+
+/// Compresses one .wav held in memory to .m4a, about a tenth of the size. Empty if it cannot.
+#[tauri::command]
+async fn compress_audio(app: AppHandle, request: tauri::ipc::Request<'_>) -> Result<tauri::ipc::Response, String> {
+    let bytes = raw_body(&request)?;
+    let dir = app.path().app_cache_dir().map_err(|e| e.to_string())?;
+    let packed = tauri::async_runtime::spawn_blocking(move || queue::compress_wav_bytes(&dir, &bytes))
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(tauri::ipc::Response::new(packed.unwrap_or_default()))
+}
+
+/// Turns a downloaded .wav into a much smaller .m4a. Returns the original path if it cannot.
+#[tauri::command]
+async fn compress_download(app: AppHandle, path: String) -> Result<String, String> {
+    let dir = app.path().download_dir().map_err(|e| e.to_string())?;
+    let wav = std::path::PathBuf::from(&path);
+    if wav.parent() != Some(dir.as_path()) {
+        return Err("Only files in Downloads can be compressed.".to_string());
+    }
+    let name = wav.with_extension("m4a");
+    let name = name.file_name().and_then(|n| n.to_str()).unwrap_or("meeting.m4a");
+    let out = meeting_files::unique_path(&dir, name)?;
+    let result = tauri::async_runtime::spawn_blocking(move || queue::compress_wav(&wav, &out, "48000"))
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(result.0.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn keep_meeting_audio_file(app: AppHandle, request: tauri::ipc::Request<'_>) -> Result<(), String> {
+    let base = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let session = header_text(&request, "x-session")?;
+    let name = header_text(&request, "x-name")?;
+    meeting_files::write_session_file(&base, &session, &name, &raw_body(&request)?).map(|_| ())
+}
+
+#[tauri::command]
+fn delete_meeting_audio_files(app: AppHandle, session_id: String) -> Result<(), String> {
+    let base = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    meeting_files::delete_session_files(&base, &session_id)
+}
+
+/// Shows a downloaded file, or a meeting's audio folder, in Finder / Explorer.
+#[tauri::command]
+fn reveal_in_folder(
+    app: AppHandle,
+    path: Option<String>,
+    session_id: Option<String>,
+) -> Result<(), String> {
+    let target = match (path, session_id) {
+        (Some(p), _) => {
+            let p = std::path::PathBuf::from(p);
+            let downloads = app.path().download_dir().map_err(|e| e.to_string())?;
+            if p.parent() != Some(downloads.as_path()) {
+                return Err("Only files in Downloads can be shown.".to_string());
+            }
+            p
+        }
+        (None, Some(id)) => {
+            let base = app.path().app_data_dir().map_err(|e| e.to_string())?;
+            meeting_files::session_dir(&base, &id)?
+        }
+        _ => return Err("Nothing to show.".to_string()),
+    };
+    if !target.exists() {
+        return Err("No audio files are saved for this meeting on this computer yet.".to_string());
+    }
+    #[cfg(target_os = "macos")]
+    let result = std::process::Command::new("/usr/bin/open").arg("-R").arg(&target).spawn();
+    #[cfg(target_os = "windows")]
+    let result = std::process::Command::new("explorer")
+        .arg(format!("/select,{}", target.display()))
+        .spawn();
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let result = std::process::Command::new("xdg-open").arg(&target).spawn();
+    result.map(|_| ()).map_err(|e| format!("Could not open the folder: {e}"))
 }
 
 #[tauri::command]
@@ -915,11 +949,7 @@ fn register_shortcuts(
             active_dictation_shortcut: dictation_shortcut_str.to_string(),
             engine: "native_tap".to_string(),
             needs_accessibility: !ax_trusted,
-            warning: if !ax_trusted {
-                Some("Enable Accessibility once in System Settings so your single-key trigger & auto-paste work everywhere.".to_string())
-            } else {
-                None
-            },
+            warning: None,
         });
     }
 
@@ -976,6 +1006,8 @@ fn register_shortcuts(
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(updates::Downloaded::default())
         .setup(|app| {
             let app_data_dir = app
                 .path()
@@ -1114,6 +1146,13 @@ pub fn run() {
                 let _ = tray_builder.build(app)?;
             }
 
+            // After an update that ran by itself, the window stays closed if it was closed before
+            if !std::env::args().any(|a| a == updates::IN_BACKGROUND) {
+                if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.show();
+                }
+            }
+
             // Convert floating pill into a true transparent non-activating panel/overlay, hidden until dictation!
             configure_floating_orb_panel(app.handle());
             hide_corner_orb(app.handle());
@@ -1123,6 +1162,8 @@ pub fn run() {
             {
                 let _ = HOTKEY_APP_HANDLE.set(app.handle().clone());
                 unsafe {
+                    fennec_stay_responsive();
+                    fennec_bar_set_callback(on_bar_button);
                     fennec_start_hotkey_tap(on_macos_hotkey_action);
                 }
             }
@@ -1130,8 +1171,9 @@ pub fn run() {
             {
                 windows_native::start_hotkey_hook(app.handle().clone());
             }
-            // Default to Option+Space / Alt+Space (works globally out-of-the-box without requiring Accessibility!)
-            let _ = register_shortcuts(app.handle(), "CommandOrControl+Shift+R", "Alt+Space");
+            // The app sends the user's own choice as soon as it has loaded
+            let voice_key = if cfg!(target_os = "macos") { "Fn" } else { "Alt+Space" };
+            let _ = register_shortcuts(app.handle(), "CommandOrControl+Shift+R", voice_key);
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -1144,14 +1186,18 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            updates::check_update,
+            updates::install_update,
+            updates::idle_seconds,
             start_recording,
             stop_recording,
             start_dictation,
             update_dictation_pill,
+            set_dictation_preview,
+            show_dictation_message,
             stop_dictation,
             cancel_dictation,
             set_hotkey_capture_paused,
-            generate_sample_speech_benchmark,
             inject_dictated_text,
             request_accessibility_permission,
             read_clipboard_text,
@@ -1168,6 +1214,12 @@ pub fn run() {
             read_chunk_audio_base64,
             complete_chunk,
             fail_chunk,
+            save_download_part,
+            compress_download,
+            compress_audio,
+            keep_meeting_audio_file,
+            delete_meeting_audio_files,
+            reveal_in_folder,
             append_markdown_line,
             check_permissions,
             is_recording_active,
@@ -1176,39 +1228,13 @@ pub fn run() {
             set_tray_tooltip,
             update_shortcuts,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running VoiceLog desktop application");
-}
-
-#[cfg(all(test, target_os = "macos"))]
-mod bench_tests {
-    use super::*;
-
-    #[test]
-    fn real_10s_and_2min_speech_benchmarks_run_cleanly() {
-        let b10 = generate_sample_speech_benchmark(Some(10)).expect("10s benchmark");
-        println!(
-            "[10S BENCH] total={:.2}s | pre_chunks={} | tail={:.2}s | meeting_60s_chunks={} | dsp={}ms",
-            b10.total_duration_sec,
-            b10.pre_chunks.len(),
-            b10.tail_duration_sec,
-            b10.meeting_chunks_count,
-            b10.local_dsp_ms
-        );
-        assert!(b10.total_duration_sec > 7.0);
-        assert!(b10.pre_chunks.len() >= 1);
-
-        let b120 = generate_sample_speech_benchmark(Some(120)).expect("2m benchmark");
-        println!(
-            "[2M BENCH] total={:.2}s | pre_chunks={} (adaptive RPM-safe) | tail={:.2}s | meeting_60s_chunks={} | dsp={}ms",
-            b120.total_duration_sec,
-            b120.pre_chunks.len(),
-            b120.tail_duration_sec,
-            b120.meeting_chunks_count,
-            b120.local_dsp_ms
-        );
-        assert!(b120.total_duration_sec > 80.0);
-        assert!(b120.pre_chunks.len() >= 8 && b120.pre_chunks.len() <= 28);
-        assert!(b120.meeting_chunks_count >= 2);
-    }
+        .build(tauri::generate_context!())
+        .expect("error while starting Fennec")
+        .run(|_app, _event| {
+            // Clicking the Dock icon brings back a closed window
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen { .. } = _event {
+                let _ = open_main_window(_app.clone());
+            }
+        });
 }

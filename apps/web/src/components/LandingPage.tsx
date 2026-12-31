@@ -10,19 +10,17 @@ import {
   Globe,
   Headphones,
   KeyRound,
-  Laptop,
   Mic,
-  Monitor,
   PhoneCall,
   Play,
   Radio,
   ShieldCheck,
-  Smartphone,
   Sparkles,
   Volume2,
 } from "lucide-react";
+import { DOWNLOADS, InstallSteps, LandingDownloads, type DownloadTarget } from "./LandingDownloads";
 
-type VisitorOS = "macos" | "windows" | "android" | "other";
+type VisitorOS = DownloadTarget | "other";
 type PreviewStep = 0 | 1 | 2;
 
 interface LandingPageProps {
@@ -30,11 +28,11 @@ interface LandingPageProps {
 }
 
 function detectVisitorOS(): VisitorOS {
-  if (typeof navigator === "undefined") return "macos";
   const ua = `${navigator.userAgent} ${navigator.platform || ""}`.toLowerCase();
   if (ua.includes("android")) return "android";
-  if (ua.includes("win")) return "windows";
-  if (ua.includes("mac")) return "macos";
+  // iPhones and iPads call themselves "like Mac OS X", and iPads even "Macintosh"
+  if (/iphone|ipad/.test(ua) || (ua.includes("mac") && navigator.maxTouchPoints > 1)) return "other";
+  if (ua.includes("mac")) return "mac";
   return "other";
 }
 
@@ -391,32 +389,8 @@ function SimpleProductWalkthrough() {
 export function LandingPage({ onLaunchWebApp }: LandingPageProps) {
   const visitorOS = useMemo(() => detectVisitorOS(), []);
 
-  const primaryDownload = useMemo(() => {
-    if (visitorOS === "windows") {
-      return {
-        label: "Download for Windows",
-        size: "2.7 MB",
-        href: "/downloads/Fennec-Windows-Setup.zip",
-        icon: Monitor,
-      };
-    }
-    if (visitorOS === "android") {
-      return {
-        label: "Download for Android",
-        size: "4.7 MB",
-        href: "/downloads/Fennec-Android.zip",
-        icon: Smartphone,
-      };
-    }
-    return {
-      label: "Download for Mac",
-      size: "4.3 MB",
-      href: "/downloads/Fennec-macOS.zip",
-      icon: Laptop,
-    };
-  }, [visitorOS]);
-
-  const PrimaryIcon = primaryDownload.icon;
+  const primary = visitorOS === "other" ? null : DOWNLOADS[visitorOS];
+  const [downloaded, setDownloaded] = useState(false);
 
   return (
     <div className="relative min-h-screen w-full overflow-x-hidden bg-[#0B0A09] text-[var(--ink-primary)]">
@@ -515,13 +489,12 @@ export function LandingPage({ onLaunchWebApp }: LandingPageProps) {
           {/* Primary CTAs */}
           <div className="animate-mask-wipe-delay-2 mt-8 flex flex-wrap items-center justify-center gap-3">
             <a
-              href={primaryDownload.href}
-              download
+              href={primary?.href ?? "#downloads"}
+              onClick={() => setDownloaded(primary !== null)}
               className="glint-sweep relative inline-flex items-center gap-2.5 overflow-hidden rounded-xl bg-[var(--ink-primary)] px-5 py-3 text-[14px] font-semibold text-[#0B0A09] shadow-[0_12px_32px_rgba(0,0,0,0.6)] transition hover:opacity-92 active:scale-[0.99]"
             >
-              <PrimaryIcon className="h-4 w-4" />
-              <span>{primaryDownload.label}</span>
-              <span className="text-[11.5px] font-normal opacity-65">({primaryDownload.size})</span>
+              <Download className="h-4 w-4" />
+              <span>{primary ? `Download for ${primary.name}` : "Download"}</span>
             </a>
 
             <button
@@ -534,19 +507,26 @@ export function LandingPage({ onLaunchWebApp }: LandingPageProps) {
             </button>
           </div>
 
+          {downloaded && visitorOS !== "other" && (
+            <div role="status" className="mx-auto mt-6 max-w-[460px] rounded-2xl border border-[var(--hairline-strong)] bg-[#12110F] p-5">
+              <p className="mb-4 text-left text-[15px] font-medium text-[var(--ink-primary)]">Your download has started. Next:</p>
+              <InstallSteps target={visitorOS} />
+            </div>
+          )}
+
           <div className="mt-4 flex flex-wrap items-center justify-center gap-3 text-[12px] text-[var(--ink-muted)]">
             <a
               href="#downloads"
               className="underline decoration-white/20 underline-offset-4 hover:text-[var(--ink-secondary)]"
             >
-              See all 4 downloads
+              Mac and Android
             </a>
             <span>·</span>
             <a
               href="#guide"
               className="underline decoration-white/20 underline-offset-4 hover:text-[var(--ink-secondary)]"
             >
-              2-minute setup guide
+              Setup
             </a>
             <span>·</span>
             <a
@@ -658,134 +638,7 @@ export function LandingPage({ onLaunchWebApp }: LandingPageProps) {
           </div>
         </section>
 
-        {/* Downloads — All 4 Platforms */}
-        <section id="downloads" className="mt-20 scroll-mt-10">
-          <div className="flex flex-wrap items-end justify-between gap-4 border-b border-[var(--hairline)] pb-4">
-            <div>
-              <div className="font-mono-tech text-[10.5px] tracking-[0.16em] text-[var(--accent-brass)]">
-                DOWNLOAD FENNEC
-              </div>
-              <h2 className="mt-1.5 font-editorial text-[30px] font-normal tracking-[-0.02em] text-[var(--ink-primary)] sm:text-[36px]">
-                Free &amp; open-source on every device.
-              </h2>
-            </div>
-            <p className="max-w-[360px] text-[13px] text-[var(--ink-secondary)]">
-              Every app includes a friendly guided setup when you first open it — ready in 2 minutes.
-            </p>
-          </div>
-
-          <div className="mt-7 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-            {/* macOS */}
-            <div
-              className={`surface-card flex flex-col justify-between rounded-2xl border bg-[#12110F] p-5 ${
-                visitorOS === "macos"
-                  ? "border-[var(--accent-brass)]/50 bg-[#161411]/92"
-                  : "border-[var(--hairline-strong)] bg-[#12110F]/90"
-              }`}
-            >
-              <div>
-                <div className="flex items-center justify-between">
-                  <Laptop className="h-5 w-5 text-[var(--accent-brass)]" />
-                  <span className="font-mono-tech text-[10.5px] text-[var(--ink-muted)]">4.3 MB</span>
-                </div>
-                <h3 className="mt-4 text-[17px] font-medium text-[var(--ink-primary)]">Mac</h3>
-                <p className="mt-1.5 text-[12.5px] leading-relaxed text-[var(--ink-secondary)]">
-                  Records your mic + call audio automatically (no extra plugins needed). Detects Discord, Meet, WhatsApp &amp; Zoom.
-                </p>
-              </div>
-              <a
-                href="/downloads/Fennec-macOS.zip"
-                download
-                className="mt-6 flex w-full items-center justify-center gap-2 rounded-xl bg-[var(--ink-primary)] px-3.5 py-2.5 text-[12.5px] font-semibold text-[#0B0A09] transition hover:opacity-90"
-              >
-                <Download className="h-3.5 w-3.5" />
-                Download Mac
-              </a>
-            </div>
-
-            {/* Windows */}
-            <div
-              className={`surface-card flex flex-col justify-between rounded-2xl border bg-[#12110F] p-5 ${
-                visitorOS === "windows"
-                  ? "border-[var(--accent-brass)]/50 bg-[#161411]/92"
-                  : "border-[var(--hairline-strong)] bg-[#12110F]/90"
-              }`}
-            >
-              <div>
-                <div className="flex items-center justify-between">
-                  <Monitor className="h-5 w-5 text-[var(--accent-brass)]" />
-                  <span className="font-mono-tech text-[10.5px] text-[var(--ink-muted)]">2.7 MB</span>
-                </div>
-                <h3 className="mt-4 text-[17px] font-medium text-[var(--ink-primary)]">
-                  Windows
-                </h3>
-                <p className="mt-1.5 text-[12.5px] leading-relaxed text-[var(--ink-secondary)]">
-                  Windows 10 &amp; 11 installer. Captures computer call audio + microphone directly with zero extra setup.
-                </p>
-              </div>
-              <a
-                href="/downloads/Fennec-Windows-Setup.zip"
-                download
-                className="mt-6 flex w-full items-center justify-center gap-2 rounded-xl bg-[var(--ink-primary)] px-3.5 py-2.5 text-[12.5px] font-semibold text-[#0B0A09] transition hover:opacity-90"
-              >
-                <Download className="h-3.5 w-3.5" />
-                Download Windows
-              </a>
-            </div>
-
-            {/* Android */}
-            <div
-              className={`surface-card flex flex-col justify-between rounded-2xl border bg-[#12110F] p-5 ${
-                visitorOS === "android"
-                  ? "border-[var(--accent-brass)]/50 bg-[#161411]/92"
-                  : "border-[var(--hairline-strong)] bg-[#12110F]/90"
-              }`}
-            >
-              <div>
-                <div className="flex items-center justify-between">
-                  <Smartphone className="h-5 w-5 text-[var(--accent-brass)]" />
-                  <span className="font-mono-tech text-[10.5px] text-[var(--ink-muted)]">4.7 MB</span>
-                </div>
-                <h3 className="mt-4 text-[17px] font-medium text-[var(--ink-primary)]">
-                  Android
-                </h3>
-                <p className="mt-1.5 text-[12.5px] leading-relaxed text-[var(--ink-secondary)]">
-                  Built for in-person meetings + Phone, WhatsApp, Discord &amp; Meet calls. Screen-off safe and syncs audio to your PC.
-                </p>
-              </div>
-              <a
-                href="/downloads/Fennec-Android.zip"
-                download
-                className="mt-6 flex w-full items-center justify-center gap-2 rounded-xl bg-[var(--ink-primary)] px-3.5 py-2.5 text-[12.5px] font-semibold text-[#0B0A09] transition hover:opacity-90"
-              >
-                <Download className="h-3.5 w-3.5" />
-                Download Android
-              </a>
-            </div>
-
-            {/* Web App */}
-            <div className="surface-card flex flex-col justify-between rounded-2xl border border-[var(--hairline-strong)] bg-[#12110F] p-5">
-              <div>
-                <div className="flex items-center justify-between">
-                  <Globe className="h-5 w-5 text-[#79B487]" />
-                  <span className="font-mono-tech text-[10.5px] text-[#79B487]">NO INSTALL</span>
-                </div>
-                <h3 className="mt-4 text-[17px] font-medium text-[var(--ink-primary)]">Web App</h3>
-                <p className="mt-1.5 text-[12.5px] leading-relaxed text-[var(--ink-secondary)]">
-                  Use Fennec right in Chrome or Safari to record, read your synced meetings, or listen to phone audio from any computer.
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={onLaunchWebApp}
-                className="mt-6 flex w-full items-center justify-center gap-2 rounded-xl border border-[var(--hairline-strong)] bg-white/[0.06] px-3.5 py-2.5 text-[12.5px] font-medium text-[var(--ink-primary)] transition hover:bg-white/[0.12]"
-              >
-                <Play className="h-3.5 w-3.5 text-[#79B487]" />
-                Open Web App
-              </button>
-            </div>
-          </div>
-        </section>
+        <LandingDownloads onLaunchWebApp={onLaunchWebApp} />
 
         {/* Ultra-Simple 3-Step Setup Guide */}
         <section id="guide" className="mt-20 scroll-mt-10">
@@ -796,7 +649,7 @@ export function LandingPage({ onLaunchWebApp }: LandingPageProps) {
                 QUICK SETUP GUIDE
               </div>
               <h2 className="mt-1.5 font-editorial text-[30px] font-normal tracking-[-0.02em] text-[var(--ink-primary)] sm:text-[36px]">
-                Ready in 3 simple steps.
+                Set up in two minutes.
               </h2>
             </div>
             <span className="text-[12px] text-[var(--ink-muted)]">
@@ -804,36 +657,12 @@ export function LandingPage({ onLaunchWebApp }: LandingPageProps) {
             </span>
           </div>
 
-          <div className="mt-7 grid gap-4 md:grid-cols-3">
-            {/* Step 1 */}
+          <div className="mt-7 grid gap-4 md:grid-cols-2">
+            {/* Key */}
             <div className="rounded-2xl border border-[var(--hairline-strong)] bg-[#12110F] p-5">
               <div className="flex items-center justify-between">
                 <span className="font-mono-tech text-[11px] tracking-[0.12em] text-[var(--accent-brass)]">
-                  STEP 1 · INSTALL
-                </span>
-                <Download className="h-4 w-4 text-[var(--ink-muted)]" />
-              </div>
-              <h3 className="mt-2.5 text-[17px] font-medium text-[var(--ink-primary)]">
-                Unzip &amp; open the app
-              </h3>
-              <ul className="mt-3 space-y-2 text-[12.5px] leading-relaxed text-[var(--ink-secondary)]">
-                <li>
-                  <strong className="text-[var(--ink-primary)]">Mac:</strong> Unzip → open DMG → drag Fennec to Applications. First time: right-click → Open.
-                </li>
-                <li>
-                  <strong className="text-[var(--ink-primary)]">Windows:</strong> Unzip → run installer → click <em>More info → Run anyway</em> if asked.
-                </li>
-                <li>
-                  <strong className="text-[var(--ink-primary)]">Android:</strong> Unzip → tap APK to install. Set <em>Battery → Unrestricted</em> for all-day screen-off recording.
-                </li>
-              </ul>
-            </div>
-
-            {/* Step 2 */}
-            <div className="rounded-2xl border border-[var(--hairline-strong)] bg-[#12110F] p-5">
-              <div className="flex items-center justify-between">
-                <span className="font-mono-tech text-[11px] tracking-[0.12em] text-[var(--accent-brass)]">
-                  STEP 2 · FREE KEY
+                  FREE KEY
                 </span>
                 <KeyRound className="h-4 w-4 text-[var(--ink-muted)]" />
               </div>
@@ -857,11 +686,11 @@ export function LandingPage({ onLaunchWebApp }: LandingPageProps) {
               </p>
             </div>
 
-            {/* Step 3 */}
+            {/* Sync */}
             <div className="rounded-2xl border border-[var(--hairline-strong)] bg-[#12110F] p-5">
               <div className="flex items-center justify-between">
                 <span className="font-mono-tech text-[11px] tracking-[0.12em] text-[#79B487]">
-                  STEP 3 · OPTIONAL SYNC
+                  OPTIONAL SYNC
                 </span>
                 <Cloud className="h-4 w-4 text-[var(--ink-muted)]" />
               </div>

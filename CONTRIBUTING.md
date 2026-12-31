@@ -1,6 +1,6 @@
 # Contributing to Fennec
 
-Thank you for your interest in contributing to **Fennec**! Fennec is an open-source (MIT), local-first, `$0/month` multilingual speech AI & meeting intelligence suite.
+Thanks for helping. Bug reports, ideas and code are all welcome. For how the parts fit together, see [How it works](docs/HOW_IT_WORKS.md).
 
 ## Monorepo Overview
 

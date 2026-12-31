@@ -13,7 +13,6 @@ import {
 } from "firebase/auth";
 import {
   collection,
-  deleteDoc,
   doc,
   getDocs,
   getDocsFromServer,
@@ -25,7 +24,6 @@ import {
   persistentMultipleTabManager,
   query,
   setDoc,
-  updateDoc,
   where,
   writeBatch,
   type Firestore,
@@ -37,6 +35,7 @@ import type {
   RecordingSession,
   TranscriptSegment,
 } from "../types.js";
+import type { CloudBackend, CloudChanges, CloudWrite } from "../storage/syncedRepository.js";
 
 export interface GoogleCredentialTokens {
   idToken?: string | null;
@@ -57,6 +56,7 @@ export interface VoiceLogRepository {
   deleteSession(sessionId: string): Promise<void>;
   upsertSegment(segment: TranscriptSegment): Promise<void>;
   deleteSegment(sessionId: string, segmentId: string): Promise<void>;
+  replaceLines(sessionId: string, remove: string[], add: TranscriptSegment[], patch: Partial<RecordingSession>): Promise<void>;
   listSessions(): Promise<RecordingSession[]>;
   listAllSegments(): Promise<TranscriptSegment[]>;
   upsertAudioChunk?(chunk: CloudAudioChunkDoc): Promise<void>;
@@ -68,8 +68,6 @@ export interface VoiceLogRepository {
   ): () => void;
 }
 
-const LOCAL_SESSIONS_KEY = "voicelog_sessions_v1";
-const LOCAL_SEGMENTS_KEY = "voicelog_segments_v1";
 const MAX_EPOCH_MS = 32_503_680_000_000;
 const FIRESTORE_BATCH_LIMIT = 350;
 
@@ -313,134 +311,6 @@ export function encodeSyncSetupCode(config: FirebaseWebConfig): string {
   return `fennec-sync://${b64}`;
 }
 
-/**
- * Local-first repository using browser/Tauri localStorage so users can record,
- * transcribe, search, summarize, and export immediately before linking Firebase.
- */
-export class LocalVoiceLogRepository implements VoiceLogRepository {
-  readonly mode = "local" as const;
-  private listeners = new Set<
-    (data: { sessions: RecordingSession[]; segments: TranscriptSegment[] }) => void
-  >();
-
-  private readJson<T>(key: string, fallback: T): T {
-    if (typeof localStorage === "undefined") return fallback;
-    try {
-      const raw = localStorage.getItem(key);
-      return raw ? (JSON.parse(raw) as T) : fallback;
-    } catch {
-      return fallback;
-    }
-  }
-
-  private writeJson<T>(key: string, value: T): boolean {
-    if (typeof localStorage === "undefined") return false;
-    try {
-      localStorage.setItem(key, JSON.stringify(value));
-      return true;
-    } catch {
-      // Handle QuotaExceededError gracefully when offline local cache exceeds 5MB
-      return false;
-    }
-  }
-
-  private notify(): void {
-    const sessions = this.readJson<RecordingSession[]>(LOCAL_SESSIONS_KEY, []).sort(
-      (a, b) => b.startedAt - a.startedAt
-    );
-    const segments = this.readJson<TranscriptSegment[]>(LOCAL_SEGMENTS_KEY, []).sort(
-      (a, b) => a.recordedAt - b.recordedAt
-    );
-    for (const listener of this.listeners) {
-      listener({ sessions, segments });
-    }
-  }
-
-  async listSessions(): Promise<RecordingSession[]> {
-    return this.readJson<RecordingSession[]>(LOCAL_SESSIONS_KEY, []).sort(
-      (a, b) => b.startedAt - a.startedAt
-    );
-  }
-
-  async listAllSegments(): Promise<TranscriptSegment[]> {
-    return this.readJson<TranscriptSegment[]>(LOCAL_SEGMENTS_KEY, []).sort(
-      (a, b) => a.recordedAt - b.recordedAt
-    );
-  }
-
-  async upsertSession(session: RecordingSession): Promise<void> {
-    const existing = await this.listSessions();
-    const next = existing.filter((s) => s.id !== session.id);
-    next.push(session);
-    this.writeJson(LOCAL_SESSIONS_KEY, next);
-    this.notify();
-  }
-
-  async deleteSession(sessionId: string): Promise<void> {
-    const sessions = (await this.listSessions()).filter((s) => s.id !== sessionId);
-    const segments = (await this.listAllSegments()).filter((seg) => seg.sessionId !== sessionId);
-    this.writeJson(LOCAL_SESSIONS_KEY, sessions);
-    this.writeJson(LOCAL_SEGMENTS_KEY, segments);
-    this.notify();
-  }
-
-  async upsertSegment(segment: TranscriptSegment): Promise<void> {
-    const segments = await this.listAllSegments();
-    const next = segments.filter((s) => s.id !== segment.id);
-    next.push(segment);
-    this.writeJson(LOCAL_SEGMENTS_KEY, next);
-    this.notify();
-  }
-
-  async deleteSegment(_sessionId: string, segmentId: string): Promise<void> {
-    const segments = (await this.listAllSegments()).filter((s) => s.id !== segmentId);
-    this.writeJson(LOCAL_SEGMENTS_KEY, segments);
-    this.notify();
-  }
-
-  /**
-   * Single-pass batch mirror used by Cloud Firestore snapshots so 800+ segments
-   * write once to localStorage instead of O(n^2) per-segment re-serialization.
-   */
-  async mergeFromCloud(
-    cloudSessions: RecordingSession[],
-    cloudSegments: TranscriptSegment[]
-  ): Promise<void> {
-    if (cloudSessions.length === 0 && cloudSegments.length === 0) return;
-
-    const existingSessions = await this.listSessions();
-    const sessMap = new Map<string, RecordingSession>();
-    for (const s of existingSessions) sessMap.set(s.id, s);
-    for (const s of cloudSessions) {
-      const local = sessMap.get(s.id);
-      if (!local || s.updatedAt >= local.updatedAt || (s.summary && !local.summary)) {
-        sessMap.set(s.id, s);
-      }
-    }
-
-    const existingSegs = await this.listAllSegments();
-    const segMap = new Map<string, TranscriptSegment>();
-    for (const seg of existingSegs) segMap.set(seg.id, seg);
-    for (const seg of cloudSegments) {
-      segMap.set(seg.id, seg);
-    }
-
-    this.writeJson(LOCAL_SESSIONS_KEY, Array.from(sessMap.values()));
-    this.writeJson(LOCAL_SEGMENTS_KEY, Array.from(segMap.values()));
-  }
-
-  subscribe(
-    onUpdate: (data: { sessions: RecordingSession[]; segments: TranscriptSegment[] }) => void,
-    _onError?: (err: Error) => void
-  ): () => void {
-    this.listeners.add(onUpdate);
-    this.notify();
-    return () => {
-      this.listeners.delete(onUpdate);
-    };
-  }
-}
-
 export interface FirebaseHandles {
   app: FirebaseApp;
   auth: Auth;
@@ -544,8 +414,8 @@ export function mergeSegmentLists(
  *   users/{uid}/sessions/{sessionId}
  *   users/{uid}/segments/{segmentId}  (flat user-scoped collection for fast 1-query full lifelog sync & search)
  */
-export class FirestoreVoiceLogRepository implements VoiceLogRepository {
-  readonly mode = "firebase" as const;
+export class FirestoreCloudBackend implements CloudBackend {
+  readonly maxBatch = FIRESTORE_BATCH_LIMIT;
 
   constructor(
     private readonly db: Firestore,
@@ -591,44 +461,21 @@ export class FirestoreVoiceLogRepository implements VoiceLogRepository {
     }
   }
 
-  async upsertSession(session: RecordingSession): Promise<void> {
-    const clean = sanitizeSessionForFirestore(session);
-    await setDoc(doc(this.sessionsCol(), clean.id), clean, { merge: true });
-  }
-
-  async deleteSession(sessionId: string): Promise<void> {
-    const allSegs = await this.listAllSegments();
-    const toDelete = allSegs.filter((s) => s.sessionId === sessionId);
-    const batchOps: Array<() => Promise<void>> = [];
-    const chunkedIds = toDelete.map((s) => s.id);
-
-    for (let i = 0; i < chunkedIds.length; i += FIRESTORE_BATCH_LIMIT) {
-      const slice = chunkedIds.slice(i, i + FIRESTORE_BATCH_LIMIT);
-      batchOps.push(async () => {
-        const batch = writeBatch(this.db);
-        for (const id of slice) {
-          batch.delete(doc(this.segmentsCol(), id));
-        }
-        await batch.commit();
-      });
+  async commitWrites(writes: CloudWrite[]): Promise<void> {
+    const batch = writeBatch(this.db);
+    for (const w of writes) {
+      if (w.op === "delete") {
+        const col = w.kind === "session" ? this.sessionsCol() : this.segmentsCol();
+        batch.delete(doc(col, sanitizeDocId(w.id, w.kind)));
+      } else if (w.kind === "session") {
+        const clean = sanitizeSessionForFirestore(w.data);
+        batch.set(doc(this.sessionsCol(), clean.id), clean);
+      } else {
+        const clean = sanitizeSegmentForFirestore(w.data);
+        batch.set(doc(this.segmentsCol(), clean.id), clean);
+      }
     }
-    for (const run of batchOps) await run();
-    await this.deleteSessionAudioChunks(sessionId).catch(() => {});
-    await deleteDoc(doc(this.sessionsCol(), sessionId));
-  }
-
-  async upsertSegment(segment: TranscriptSegment): Promise<void> {
-    const clean = sanitizeSegmentForFirestore(segment);
-    await setDoc(doc(this.segmentsCol(), clean.id), clean, { merge: true });
-    await updateDoc(doc(this.sessionsCol(), clean.sessionId), {
-      updatedAt: Date.now(),
-    }).catch(() => {
-      // Session doc may not exist yet if created concurrently
-    });
-  }
-
-  async deleteSegment(_sessionId: string, segmentId: string): Promise<void> {
-    await deleteDoc(doc(this.segmentsCol(), segmentId));
+    await batch.commit();
   }
 
   async listSessions(): Promise<RecordingSession[]> {
@@ -643,117 +490,42 @@ export class FirestoreVoiceLogRepository implements VoiceLogRepository {
     return snap.docs.map((d) => d.data() as TranscriptSegment);
   }
 
-  /**
-   * Batch-reconciles local sessions and segments into Cloud Firestore in chunks of 350 docs.
-   * Checks live server state first (falling back offline) and updates BOTH missing sessions and
-   * existing sessions whose local metadata/summary/segmentCount is newer, while preserving immutable fields.
-   */
-  async syncFromLocal(
-    localSessions: RecordingSession[],
-    localSegments: TranscriptSegment[]
-  ): Promise<CloudSyncReport> {
-    const [cloudSessions, cloudSegments] = await Promise.all([
-      this.listSessions(),
-      this.listAllSegments(),
-    ]);
-
-    const cloudSessMap = new Map<string, RecordingSession>();
-    for (const s of cloudSessions) cloudSessMap.set(s.id, s);
-
-    const cloudSegMap = new Map<string, TranscriptSegment>();
-    for (const seg of cloudSegments) cloudSegMap.set(seg.id, seg);
-
-    const pendingWrites: Array<
-      | { kind: "session"; data: RecordingSession }
-      | { kind: "segment"; data: TranscriptSegment }
-    > = [];
-
-    let uploadedSessions = 0;
-    let uploadedSegments = 0;
-
-    for (const localSess of localSessions) {
-      const cloudSess = cloudSessMap.get(localSess.id);
-      const needsUpload =
-        !cloudSess ||
-        localSess.updatedAt > cloudSess.updatedAt ||
-        (Boolean(localSess.summary) && !cloudSess.summary) ||
-        (localSess.status === "completed" && cloudSess.status === "recording") ||
-        (localSess.speakerRoster?.length ?? 0) > (cloudSess.speakerRoster?.length ?? 0) ||
-        localSess.segmentCount > cloudSess.segmentCount;
-
-      if (needsUpload) {
-        const sanitized = sanitizeSessionForFirestore(localSess, cloudSess?.startedAt);
-        pendingWrites.push({ kind: "session", data: sanitized });
-        uploadedSessions += 1;
-      }
-    }
-
-    for (const localSeg of localSegments) {
-      const cloudSeg = cloudSegMap.get(localSeg.id);
-      const needsUpload =
-        !cloudSeg ||
-        localSeg.text !== cloudSeg.text ||
-        (localSeg.speakerLabel ?? "") !== (cloudSeg.speakerLabel ?? "");
-
-      if (needsUpload) {
-        const sanitized = sanitizeSegmentForFirestore(localSeg, cloudSeg?.createdAt);
-        pendingWrites.push({ kind: "segment", data: sanitized });
-        uploadedSegments += 1;
-      }
-    }
-
-    for (let i = 0; i < pendingWrites.length; i += FIRESTORE_BATCH_LIMIT) {
-      const chunk = pendingWrites.slice(i, i + FIRESTORE_BATCH_LIMIT);
-      const batch = writeBatch(this.db);
-      for (const item of chunk) {
-        if (item.kind === "session") {
-          batch.set(doc(this.sessionsCol(), item.data.id), item.data, { merge: true });
-        } else {
-          batch.set(doc(this.segmentsCol(), item.data.id), item.data, { merge: true });
-        }
-      }
-      await batch.commit();
-    }
-
-    return {
-      uploadedSessions,
-      uploadedSegments,
-      cloudSessionCount: new Set([...cloudSessMap.keys(), ...localSessions.map((s) => s.id)]).size,
-      cloudSegmentCount: new Set([...cloudSegMap.keys(), ...localSegments.map((s) => s.id)]).size,
-    };
-  }
-
-  subscribe(
-    onUpdate: (data: { sessions: RecordingSession[]; segments: TranscriptSegment[] }) => void,
-    onError?: (err: Error) => void
+  /** Streams only what changed since the last snapshot, including deletes made on other devices. */
+  subscribeChanges(
+    onChange: (c: CloudChanges) => void,
+    onError?: (e: Error) => void,
+    sinceMs = 0
   ): () => void {
-    let sessions: RecordingSession[] = [];
-    let segments: TranscriptSegment[] = [];
-
-    const emit = () => onUpdate({ sessions, segments });
-
     const unsubSessions = onSnapshot(
-      query(this.sessionsCol(), orderBy("startedAt", "desc")),
+      this.sessionsCol(),
       (snap) => {
-        sessions = snap.docs.map((d) => d.data() as RecordingSession);
-        emit();
+        const sessions: RecordingSession[] = [];
+        const removedSessionIds: string[] = [];
+        for (const ch of snap.docChanges()) {
+          if (ch.type === "removed") removedSessionIds.push(ch.doc.id);
+          else if (!ch.doc.metadata.hasPendingWrites) sessions.push(ch.doc.data() as RecordingSession);
+        }
+        if (sessions.length || removedSessionIds.length) {
+          onChange({ sessions, segments: [], removedSessionIds, removedSegmentIds: [] });
+        }
       },
-      (err) => {
-        onError?.(err);
-      }
+      (err) => onError?.(err)
     );
-
     const unsubSegments = onSnapshot(
-      query(this.segmentsCol(), orderBy("recordedAt", "asc")),
+      query(this.segmentsCol(), where("recordedAt", ">", sinceMs)),
       (snap) => {
-        segments = snap.docs.map((d) => d.data() as TranscriptSegment);
-        emit();
+        const segments: TranscriptSegment[] = [];
+        const removedSegmentIds: string[] = [];
+        for (const ch of snap.docChanges()) {
+          if (ch.type === "removed") removedSegmentIds.push(ch.doc.id);
+          else if (!ch.doc.metadata.hasPendingWrites) segments.push(ch.doc.data() as TranscriptSegment);
+        }
+        if (segments.length || removedSegmentIds.length) {
+          onChange({ sessions: [], segments, removedSessionIds: [], removedSegmentIds });
+        }
       },
-      (err) => {
-        onError?.(err);
-      }
+      (err) => onError?.(err)
     );
-
     return () => {
       unsubSessions();
       unsubSegments();

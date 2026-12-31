@@ -110,7 +110,7 @@ export function formatShortcutLabel(shortcut: string, compact = false): string {
       return compact ? (isMac ? "Left ⌃" : "Left Ctrl") : isMac ? "Left ⌃ Control" : "Left Ctrl";
     case "fn":
     case "globe":
-      return "Fn / Globe";
+      return compact ? "fn" : "fn (Globe)";
     case "capslock":
       return "Caps Lock";
     default:

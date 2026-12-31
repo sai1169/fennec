@@ -101,6 +101,10 @@ export const HoldToConfirmButton = memo(function HoldToConfirmButton({
   const [confirmed, setConfirmed] = useState(false);
   const timerRef = useRef<number | null>(null);
 
+  /** A short tap asks "Delete?" instead of doing nothing. A second tap confirms. */
+  const [asking, setAsking] = useState(false);
+  const askTimerRef = useRef<number | null>(null);
+
   const cancelHold = useCallback(() => {
     if (timerRef.current) {
       window.clearTimeout(timerRef.current);
@@ -109,17 +113,42 @@ export const HoldToConfirmButton = memo(function HoldToConfirmButton({
     setHolding(false);
   }, []);
 
+  const finish = useCallback(() => {
+    if (askTimerRef.current) window.clearTimeout(askTimerRef.current);
+    setAsking(false);
+    setHolding(false);
+    setConfirmed(true);
+    void onConfirm();
+    window.setTimeout(() => setConfirmed(false), 900);
+  }, [onConfirm]);
+
+  const release = useCallback(() => {
+    const wasShort = timerRef.current !== null;
+    cancelHold();
+    if (!wasShort) return;
+    if (asking) {
+      finish();
+      return;
+    }
+    setAsking(true);
+    askTimerRef.current = window.setTimeout(() => setAsking(false), 3500);
+  }, [asking, cancelHold, finish]);
+
+  useEffect(
+    () => () => {
+      if (askTimerRef.current) window.clearTimeout(askTimerRef.current);
+    },
+    []
+  );
+
   const startHold = useCallback(() => {
     if (confirmed) return;
     setHolding(true);
     timerRef.current = window.setTimeout(() => {
       timerRef.current = null;
-      setHolding(false);
-      setConfirmed(true);
-      void onConfirm();
-      window.setTimeout(() => setConfirmed(false), 900);
+      finish();
     }, holdMs);
-  }, [confirmed, holdMs, onConfirm]);
+  }, [confirmed, holdMs, finish]);
 
   useEffect(() => cancelHold, [cancelHold]);
 
@@ -131,7 +160,7 @@ export const HoldToConfirmButton = memo(function HoldToConfirmButton({
         e.currentTarget.setPointerCapture?.(e.pointerId);
         startHold();
       }}
-      onPointerUp={cancelHold}
+      onPointerUp={release}
       onPointerCancel={cancelHold}
       onPointerLeave={cancelHold}
       onKeyDown={(e) => {
@@ -142,7 +171,7 @@ export const HoldToConfirmButton = memo(function HoldToConfirmButton({
       }}
       onKeyUp={(e) => {
         if (e.key === "Enter" || e.key === " ") {
-          cancelHold();
+          release();
         }
       }}
       title={title}
@@ -163,7 +192,9 @@ export const HoldToConfirmButton = memo(function HoldToConfirmButton({
       <span className="relative z-10 inline-flex items-center justify-center gap-1.5">
         {icon}
         {!compact && (
-          <span>{confirmed ? doneLabel : holding ? holdingLabel : idleLabel}</span>
+          <span>
+            {confirmed ? doneLabel : holding ? holdingLabel : asking ? "Delete?" : idleLabel}
+          </span>
         )}
       </span>
     </button>
@@ -425,10 +456,8 @@ export const LiquidHeartButton = memo(function LiquidHeartButton({
       onClick={handleClick}
       aria-label={liked ? "Remove from favorites" : "Favorite meeting"}
       title={liked ? "Remove from favorites" : "Favorite meeting"}
-      className={`btn-tactile relative inline-flex ${dims} shrink-0 items-center justify-center rounded-lg border transition-colors ${
-        liked
-          ? "border-[#E04F33]/45 bg-[#E04F33]/14 text-[#E04F33]"
-          : "border-[var(--hairline)] text-[var(--ink-muted)] hover:border-[var(--hairline-strong)] hover:text-[var(--ink-primary)]"
+      className={`btn-tactile relative inline-flex ${dims} shrink-0 items-center justify-center rounded-lg transition-colors hover:bg-white/[0.06] ${
+        liked ? "text-[#E04F33]" : "text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
       }`}
     >
       {bursting && (

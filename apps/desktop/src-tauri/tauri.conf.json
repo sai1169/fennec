@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Fennec",
-  "version": "0.1.0",
+  "version": "../../../package.json",
   "identifier": "com.voicelog.desktop",
   "build": {
     "beforeDevCommand": "cd ../web && npm run dev",
@@ -19,7 +19,9 @@
         "height": 800,
         "minWidth": 840,
         "minHeight": 560,
-        "resizable": true
+        "resizable": true,
+        "backgroundThrottling": "disabled",
+        "visible": false
       },
       {
         "label": "pill",
@@ -34,7 +36,9 @@
         "skipTaskbar": true,
         "resizable": false,
         "focus": false,
-        "shadow": false
+        "shadow": false,
+        "backgroundThrottling": "disabled",
+        "acceptFirstMouse": true
       }
     ],
     "security": {
@@ -51,5 +55,16 @@
       "icons/icon.ico",
       "icons/icon.png"
     ]
+  },
+  "plugins": {
+    "updater": {
+      "endpoints": [
+        "https://fennec-beta-sync-1213.web.app/updates.json"
+      ],
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDQ2QUYyOEQ1MjNCNDNERTkKUldUcFBiUWoxU2l2UnFQVGRjL2loYzQxVGplN0dCVDdudElHbTN0SThVZzYyb1B4Zk4ydGYrS3cK",
+      "windows": {
+        "installMode": "quiet"
+      }
+    }
   }
 }

@@ -60,7 +60,8 @@ public class VoiceLogAudioPlugin extends Plugin implements VoiceLogRecordingServ
     @Override
     public void load() {
         instance = this;
-        queueDb = new VoiceLogQueueDb(getContext());
+        queueDb = VoiceLogQueueDb.get(getContext());
+        SelfUpdater.scheduleNightly(getContext());
         lastRecoveredCount = queueDb.recoverInterruptedJournal();
         VoiceLogRecordingService.setListener(this);
         VoiceLogSyncService.setSyncListener(this);
@@ -345,7 +346,10 @@ public class VoiceLogAudioPlugin extends Plugin implements VoiceLogRecordingServ
     public void triggerBackgroundSync(PluginCall call) {
         boolean active = VoiceLogBackgroundProcessor.hasConfiguredApiKeys(getContext());
         int pending = queueDb != null ? queueDb.countPending() : 0;
-        if (active && pending > 0) {
+        if (active && pending > 0 && Boolean.TRUE.equals(call.getBoolean("retryNow", false))) {
+            queueDb.retryAllNow();
+        }
+        if (active && pending > 0 && queueDb.countDue() > 0) {
             VoiceLogSyncService.enqueueDrain(getContext());
         }
         JSObject res = new JSObject();
@@ -355,10 +359,22 @@ public class VoiceLogAudioPlugin extends Plugin implements VoiceLogRecordingServ
     }
 
     @PluginMethod
-    public void drainCompletedResults(PluginCall call) {
+    public void listCompletedResults(PluginCall call) {
         JSObject res = new JSObject();
-        res.put("results", queueDb != null ? queueDb.drainCompletedResults(50) : new JSArray());
+        // A few at a time: each one carries its audio, and a whole day at once would run out of memory
+        res.put("results", queueDb != null ? queueDb.listCompletedResults(8) : new JSArray());
         call.resolve(res);
+    }
+
+    @PluginMethod
+    public void ackCompletedResult(PluginCall call) {
+        String chunkId = call.getString("chunkId");
+        if (chunkId == null || chunkId.isEmpty()) {
+            call.reject("chunkId is required");
+            return;
+        }
+        queueDb.ackCompletedResult(chunkId);
+        call.resolve();
     }
 
     @PluginMethod
@@ -404,6 +420,224 @@ public class VoiceLogAudioPlugin extends Plugin implements VoiceLogRecordingServ
             queueDb.completeChunk(chunkId, deleteAudio);
         }
         call.resolve();
+    }
+
+    /**
+     * Saves a file to the phone's Downloads in parts. The first call returns an id for the rest.
+     * Android 10+ uses the shared Downloads folder; older versions use the app's own one.
+     */
+    private final java.util.concurrent.ExecutorService updater = Executors.newSingleThreadExecutor();
+    private volatile File readyUpdate;
+    private final java.util.concurrent.ExecutorService audioPacker = Executors.newSingleThreadExecutor();
+    private final java.util.concurrent.ExecutorService downloads = Executors.newSingleThreadExecutor();
+
+    @PluginMethod
+    public void saveDownloadPart(PluginCall call) {
+        final String name = call.getString("name", "meeting").replaceAll("[\\\\/:*?\"<>|\\p{Cntrl}]", "-");
+        final String mime = call.getString("mimeType", "application/octet-stream");
+        final String base64 = call.getString("base64", "");
+        final String id = call.getString("id");
+        final boolean last = Boolean.TRUE.equals(call.getBoolean("last", false));
+        downloads.execute(() -> {
+            // Collected in a private file first, so a download that stops halfway never leaves a broken
+            // file in the user's Downloads folder.
+            File part = null;
+            try {
+                File dir = new File(getContext().getCacheDir(), "downloads");
+                //noinspection ResultOfMethodCallIgnored
+                dir.mkdirs();
+                if (id == null) {
+                    File[] leftovers = dir.listFiles();
+                    //noinspection ResultOfMethodCallIgnored
+                    if (leftovers != null) for (File f : leftovers) f.delete();
+                }
+                String partName = id != null ? new File(id).getName() : "part-" + System.currentTimeMillis();
+                part = new File(dir, partName);
+                try (OutputStream out = new java.io.FileOutputStream(part, true)) {
+                    out.write(android.util.Base64.decode(base64, android.util.Base64.DEFAULT));
+                }
+                JSObject res = new JSObject();
+                res.put("id", partName);
+                res.put("name", last ? publishDownload(part, name, mime) : name);
+                call.resolve(res);
+            } catch (Exception e) {
+                //noinspection ResultOfMethodCallIgnored
+                if (part != null) part.delete();
+                call.reject("Could not save the file: " + e.getMessage());
+            }
+        });
+    }
+
+    /** Whether the floating button for voice typing is on. */
+    @PluginMethod
+    public void voiceTypingStatus(PluginCall call) {
+        JSObject res = new JSObject();
+        res.put("on", VoiceTypingService.isOn());
+        call.resolve(res);
+    }
+
+    /** Asks for the microphone if needed, then opens the page where Android lets the user turn it on. */
+    @PluginMethod
+    public void turnOnVoiceTyping(PluginCall call) {
+        if (getPermissionState("audio") != PermissionState.GRANTED) {
+            requestPermissionForAlias("audio", call, "voiceTypingMicCallback");
+            return;
+        }
+        String service = new android.content.ComponentName(getContext(), VoiceTypingService.class).flattenToString();
+        android.os.Bundle point = new android.os.Bundle();
+        point.putString(":settings:fragment_args_key", service);
+        // The extras only make some phones scroll to Fennec. Others ignore them.
+        getActivity().startActivity(new Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS)
+            .putExtra(":settings:fragment_args_key", service)
+            .putExtra(":settings:show_fragment_args", point));
+        android.widget.Toast.makeText(getContext(), "Open Installed apps, then Fennec voice typing, and turn it on",
+            android.widget.Toast.LENGTH_LONG).show();
+        call.resolve();
+    }
+
+    @PermissionCallback
+    private void voiceTypingMicCallback(PluginCall call) {
+        if (getPermissionState("audio") == PermissionState.GRANTED) turnOnVoiceTyping(call);
+        else call.reject("Fennec needs the microphone to hear you.");
+    }
+
+    @PluginMethod
+    public void turnOffVoiceTyping(PluginCall call) {
+        VoiceTypingService.turnOff();
+        call.resolve();
+    }
+
+    /** What was dictated in other apps since Fennec last looked. */
+    @PluginMethod
+    public void listDictations(PluginCall call) {
+        JSObject res = new JSObject();
+        res.put("json", VoiceTypingService.said(getContext()));
+        call.resolve(res);
+    }
+
+    @PluginMethod
+    public void ackDictations(PluginCall call) {
+        VoiceTypingService.forget(getContext(), call.getLong("upTo", 0L));
+        call.resolve();
+    }
+
+    /** Downloads a newer version if there is one, and says which. */
+    @PluginMethod
+    public void checkUpdate(PluginCall call) {
+        updater.execute(() -> {
+            try {
+                SelfUpdater.Update update = SelfUpdater.find(getContext());
+                if (update != null) {
+                    readyUpdate = SelfUpdater.download(getContext(), update);
+                }
+                JSObject res = new JSObject();
+                res.put("version", update != null ? update.version : null);
+                call.resolve(res);
+            } catch (Exception e) {
+                call.reject(e.getMessage());
+            }
+        });
+    }
+
+    /** Installs the downloaded version. The first time, Android wants the user to allow this. */
+    @PluginMethod
+    public void installUpdate(PluginCall call) {
+        updater.execute(() -> {
+            JSObject res = new JSObject();
+            try {
+                if (readyUpdate == null) throw new java.io.IOException("There is no update to install.");
+                if (VoiceLogRecordingService.isRunning()) throw new java.io.IOException("Fennec is recording. Update afterwards.");
+                boolean allowed = SelfUpdater.mayInstall(getContext());
+                res.put("needsPermission", !allowed);
+                if (allowed) {
+                    SelfUpdater.install(getContext(), readyUpdate, true);
+                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    getActivity().startActivity(new Intent(
+                        android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:" + getContext().getPackageName())
+                    ));
+                }
+                call.resolve(res);
+            } catch (Exception e) {
+                call.reject(e.getMessage());
+            }
+        });
+    }
+
+    /** Compresses one .wav to .m4a, about a tenth of the size. */
+    @PluginMethod
+    public void compressAudio(PluginCall call) {
+        final String base64 = call.getString("base64", "");
+        audioPacker.execute(() -> {
+            File wav = null;
+            File m4a = null;
+            try {
+                wav = File.createTempFile("pack", ".wav", getContext().getCacheDir());
+                m4a = new File(wav.getPath() + ".m4a");
+                try (OutputStream out = new java.io.FileOutputStream(wav)) {
+                    out.write(android.util.Base64.decode(base64, android.util.Base64.DEFAULT));
+                }
+                AudioCompressor.wavToM4a(wav, m4a, 32_000);
+                JSObject res = new JSObject();
+                res.put("base64", android.util.Base64.encodeToString(queueDb.readFileBytes(m4a.getPath()), android.util.Base64.NO_WRAP));
+                call.resolve(res);
+            } catch (Exception e) {
+                call.reject("Could not compress the audio: " + e.getMessage());
+            } finally {
+                //noinspection ResultOfMethodCallIgnored
+                if (wav != null) wav.delete();
+                //noinspection ResultOfMethodCallIgnored
+                if (m4a != null) m4a.delete();
+            }
+        });
+    }
+
+    /** Moves a finished file to Downloads and returns its final name. Long WAVs become compact .m4a. */
+    private String publishDownload(File part, String name, String mime) throws java.io.IOException {
+        File source = part;
+        if (name.endsWith(".wav")) {
+            File m4a = new File(part.getParentFile(), part.getName() + ".m4a");
+            try {
+                AudioCompressor.wavToM4a(part, m4a, 48_000);
+                source = m4a;
+                name = name.substring(0, name.length() - 4) + ".m4a";
+                mime = "audio/mp4";
+            } catch (java.io.IOException e) {
+                // Keep the larger WAV rather than fail the download
+            }
+        }
+        android.content.ContentResolver resolver = getContext().getContentResolver();
+        Uri uri;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            android.content.ContentValues v = new android.content.ContentValues();
+            v.put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, name);
+            v.put(android.provider.MediaStore.MediaColumns.MIME_TYPE, mime);
+            v.put(android.provider.MediaStore.MediaColumns.IS_PENDING, 1);
+            uri = resolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
+        } else {
+            uri = Uri.fromFile(new File(getContext().getExternalFilesDir(android.os.Environment.DIRECTORY_DOWNLOADS), name));
+        }
+        if (uri == null) throw new java.io.IOException("Downloads folder is not available");
+        boolean copied = false;
+        try (java.io.InputStream in = new java.io.FileInputStream(source);
+             OutputStream out = resolver.openOutputStream(uri)) {
+            if (out == null) throw new java.io.IOException("Could not open the file");
+            byte[] buf = new byte[1 << 16];
+            for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n);
+            copied = true;
+        } finally {
+            if (!copied && "content".equals(uri.getScheme())) resolver.delete(uri, null, null);
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            android.content.ContentValues done = new android.content.ContentValues();
+            done.put(android.provider.MediaStore.MediaColumns.IS_PENDING, 0);
+            resolver.update(uri, done, null, null);
+        }
+        //noinspection ResultOfMethodCallIgnored
+        part.delete();
+        //noinspection ResultOfMethodCallIgnored
+        if (source != part) source.delete();
+        return name;
     }
 
     @PluginMethod
@@ -692,6 +926,13 @@ public class VoiceLogAudioPlugin extends Plugin implements VoiceLogRecordingServ
         JSObject payload = new JSObject();
         payload.put("sessionId", sessionId);
         notifyListeners("recordingStopped", payload);
+    }
+
+    @Override
+    public void onMicProblem(String problem) {
+        JSObject payload = new JSObject();
+        payload.put("problem", problem);
+        notifyListeners("micProblem", payload);
     }
 
     @Override

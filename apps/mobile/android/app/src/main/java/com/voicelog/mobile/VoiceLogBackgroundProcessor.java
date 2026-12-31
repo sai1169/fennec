@@ -55,7 +55,6 @@ public class VoiceLogBackgroundProcessor {
         Pattern.compile("(?:AIza[0-9A-Za-z_-]{25,}|AQ\\.[0-9A-Za-z._-]{25,})");
 
     private static final int MAX_PARALLEL_WORKERS = 2;
-    private static final int MAX_RETRIES = 6;
 
     public interface ProgressCallback {
         void onProgress(int remaining, int completedInPass);
@@ -198,7 +197,7 @@ public class VoiceLogBackgroundProcessor {
                     pool.submit(() -> {
                         try {
                             while (consecutiveErrors.get() < 4) {
-                                VoiceLogQueueDb.PendingChunkRow chunk = queueDb.claimNextPendingChunk(MAX_RETRIES);
+                                VoiceLogQueueDb.PendingChunkRow chunk = queueDb.claimNextPendingChunk();
                                 if (chunk == null) break;
                                 boolean ok = processSingleChunk(context, queueDb, cfg, geminiKeys, chunk, callback);
                                 if (ok) {
@@ -223,7 +222,7 @@ public class VoiceLogBackgroundProcessor {
                 } finally {
                     pool.shutdownNow();
                 }
-            } while (rerunRequested.get() && queueDb.countPending() > 0);
+            } while (rerunRequested.get() && queueDb.countDue() > 0);
         } finally {
             draining.set(false);
         }
@@ -272,6 +271,7 @@ public class VoiceLogBackgroundProcessor {
 
             JSONArray turns = null;
             Exception lastErr = null;
+            int emptyAnswers = 0;
             for (String model : orderedModels) {
                 try {
                     if (model.toLowerCase(Locale.US).contains("transcribe") && !model.toLowerCase(Locale.US).contains("live")) {
@@ -279,7 +279,9 @@ public class VoiceLogBackgroundProcessor {
                     } else {
                         turns = transcribeViaGenerateContent(geminiKeys, model, audioB64, chunk, scriptMode, vocab);
                     }
-                    break;
+                    // Now and then a model returns no words for audio that has speech. Ask one other
+                    // model before accepting that, or those sentences would be lost for good.
+                    if (turns.length() > 0 || ++emptyAnswers >= 2 || chunk.endOffsetSec - chunk.startOffsetSec < 2.0) break;
                 } catch (Exception e) {
                     lastErr = e;
                 }
@@ -295,17 +297,7 @@ public class VoiceLogBackgroundProcessor {
 
             // Enforce Romanized Hinglish/Tenglish when scriptMode == "romanized"
             if ("romanized".equals(scriptMode)) {
-                for (int i = 0; i < turns.length(); i++) {
-                    JSONObject t = turns.getJSONObject(i);
-                    String txt = t.optString("text", "");
-                    if (containsIndicScript(txt)) {
-                        String rom = romanizeWithGemini(geminiKeys, fastModel, txt);
-                        if (rom != null && !rom.trim().isEmpty() && !rom.equals(txt)) {
-                            t.put("text", rom.trim());
-                            t.remove("words");
-                        }
-                    }
-                }
+                romanizeTurns(geminiKeys, fastModel, turns);
             }
 
             // Build canonical TranscriptSegment JSON entries matching @voicelog/core + firestore.rules
@@ -673,26 +665,85 @@ public class VoiceLogBackgroundProcessor {
         throw lastErr != null ? lastErr : new IOException("All keys failed for " + model);
     }
 
-    private static String romanizeWithGemini(List<String> allKeys, String fastModel, String indicText) {
+    /**
+     * Rewrites every line of a part that is in an Indian script with one request. Lines the model
+     * misses are left as they are: the app converts those on the device when it stores them.
+     */
+    private static void romanizeTurns(List<String> allKeys, String fastModel, JSONArray turns) {
         try {
-            String model = (fastModel != null && !fastModel.isEmpty()) ? fastModel : "gemini-3.1-flash-lite";
+            List<JSONObject> todo = new ArrayList<>();
+            StringBuilder lines = new StringBuilder();
+            for (int i = 0; i < turns.length(); i++) {
+                JSONObject t = turns.getJSONObject(i);
+                String txt = t.optString("text", "");
+                if (!containsIndicScript(txt)) continue;
+                todo.add(t);
+                lines.append(todo.size()).append("| ").append(txt.replaceAll("\\s+", " ")).append('\n');
+            }
+            if (todo.isEmpty()) return;
+            String model = (fastModel != null && !fastModel.isEmpty() && !fastModel.contains("transcribe"))
+                ? fastModel : "gemini-3.1-flash-lite";
             List<String> keys = getOrderedKeys(allKeys, model);
-            if (keys.isEmpty()) return indicText;
-            String prompt = "Convert the following Hindi/Telugu/English text into natural Romanized Latin letters (Hinglish/Tenglish) with ZERO Devanagari or Telugu characters. Keep meaning exact. Return ONLY the converted text:\n" + indicText;
+            if (keys.isEmpty()) return;
+            String prompt =
+                "Rewrite Hindi, Telugu and other Indian-language words in Latin letters, spelled the way people type them in chat (Hinglish / Tenglish).\n" +
+                "Keep the same words in the same order. Do NOT translate. Keep English words in normal English spelling. Use only standard ASCII letters, digits and punctuation, with no accents.\n" +
+                "The input has " + todo.size() + " numbered lines. Output the same lines with the same \"number| text\" format and nothing else.\n\n" + lines;
             JSONObject body = new JSONObject();
             body.put("contents", new JSONArray().put(
                 new JSONObject().put("role", "user").put("parts", new JSONArray().put(new JSONObject().put("text", prompt)))
             ));
-            body.put("generationConfig", new JSONObject().put("temperature", 0.0).put("maxOutputTokens", 1024));
+            body.put("generationConfig", new JSONObject().put("temperature", 0.0).put("maxOutputTokens", 4096));
             String url = GEMINI_GEN_BASE + URLEncoder.encode(model, "UTF-8") + ":generateContent";
-            HttpResult res = postJson(url, body.toString(), "x-goog-api-key", keys.get(0), 15_000);
-            if (res.status >= 200 && res.status < 300) {
-                String out = extractGenerateContentText(res.body);
-                if (out != null && !out.trim().isEmpty()) return out.trim();
+            HttpResult res = postJson(url, body.toString(), "x-goog-api-key", keys.get(0), 20_000);
+            if (res.status < 200 || res.status >= 300) return;
+            String out = extractGenerateContentText(res.body);
+            if (out == null) return;
+            Matcher m = Pattern.compile("(?m)^\\s*(\\d+)\\s*[|.):]\\s*(.+)$").matcher(out);
+            while (m.find()) {
+                int idx = Integer.parseInt(m.group(1)) - 1;
+                if (idx < 0 || idx >= todo.size()) continue;
+                JSONObject t = todo.get(idx);
+                String src = t.optString("text", "");
+                String rom = m.group(2).trim();
+                double ratio = (double) rom.length() / Math.max(1, src.length());
+                // Far shorter or longer than the source means it was summarised or padded
+                if (containsIndicScript(rom) || (src.length() >= 12 && (ratio < 0.45 || ratio > 3.2))) continue;
+                t.put("text", rom);
+                JSONArray words = retimeWords(t.optJSONArray("words"), rom);
+                if (words != null) t.put("words", words);
+                else t.remove("words");
             }
         } catch (Exception ignored) {
+            // The app converts anything left over
         }
-        return indicText;
+    }
+
+    /** Carries word timings over to the rewritten line, so tapping a word still plays it. */
+    private static JSONArray retimeWords(JSONArray words, String newText) throws Exception {
+        if (words == null || words.length() == 0) return null;
+        String[] tokens = newText.trim().split("\\s+");
+        JSONArray out = new JSONArray();
+        double step = (double) words.length() / tokens.length;
+        for (int i = 0; i < tokens.length; i++) {
+            double s = timeAt(words, i * step, false);
+            double e = timeAt(words, (i + 1) * step, true);
+            out.put(new JSONObject().put("w", tokens[i]).put("s", round2(s)).put("e", round2(Math.max(s, e))));
+        }
+        return out;
+    }
+
+    private static double timeAt(JSONArray words, double pos, boolean end) throws Exception {
+        int i = (int) Math.floor(pos);
+        double frac = pos - i;
+        if (end && frac < 1e-6) {
+            i -= 1;
+            frac = 1.0;
+        }
+        i = Math.max(0, Math.min(words.length() - 1, i));
+        JSONObject w = words.getJSONObject(i);
+        double s = w.getDouble("s");
+        return s + (w.getDouble("e") - s) * Math.min(1.0, frac);
     }
 
     private static boolean uploadToFirestoreRest(
@@ -801,7 +852,7 @@ public class VoiceLogBackgroundProcessor {
                     sf.put("durationSec", fsInt(Math.max(1, sessionMeta.durationSec)));
                     sf.put("segmentCount", fsInt(Math.max(0, sessionMeta.segmentCount)));
                     sf.put("tags", fsStringArray(sessionMeta.tagsJson));
-                    sf.put("audioStored", new JSONObject().put("booleanValue", uploadedAudio || keepMeetingAudio));
+                    sf.put("audioStored", new JSONObject().put("booleanValue", uploadedAudio));
                     sf.put("updatedAt", fsInt(nowMs));
                     patchJson(sessUrl, new JSONObject().put("fields", sf).toString(), idToken, 15_000);
                 } else if (getRes.status >= 200 && getRes.status < 300) {
@@ -814,9 +865,12 @@ public class VoiceLogBackgroundProcessor {
                     JSONObject pf = new JSONObject();
                     pf.put("durationSec", fsInt(Math.max(existingDur, sessionMeta.durationSec)));
                     pf.put("segmentCount", fsInt(Math.max(existingSegs + segmentsArr.length(), sessionMeta.segmentCount)));
-                    pf.put("audioStored", new JSONObject().put("booleanValue", uploadedAudio || keepMeetingAudio));
                     pf.put("updatedAt", fsInt(nowMs));
-                    String mask = "?updateMask.fieldPaths=durationSec&updateMask.fieldPaths=segmentCount&updateMask.fieldPaths=audioStored&updateMask.fieldPaths=updatedAt";
+                    String mask = "?updateMask.fieldPaths=durationSec&updateMask.fieldPaths=segmentCount&updateMask.fieldPaths=updatedAt";
+                    if (uploadedAudio) {
+                        pf.put("audioStored", new JSONObject().put("booleanValue", true));
+                        mask += "&updateMask.fieldPaths=audioStored";
+                    }
                     if (!stillRecordingThis) {
                         pf.put("status", fsStr("completed"));
                         pf.put("endedAt", fsInt(finalEndedAt));
@@ -825,7 +879,8 @@ public class VoiceLogBackgroundProcessor {
                     patchJson(sessUrl + mask, new JSONObject().put("fields", pf).toString(), idToken, 15_000);
                 }
             }
-            return true;
+            // Without its audio this part is not fully in the cloud yet, so let the app upload it again
+            return uploadedAudio || !keepMeetingAudio;
         } catch (Exception e) {
             return false;
         }
@@ -927,7 +982,7 @@ public class VoiceLogBackgroundProcessor {
         if (text == null) return false;
         for (int i = 0; i < text.length(); i++) {
             char c = text.charAt(i);
-            if ((c >= 0x0900 && c <= 0x097F) || (c >= 0x0C00 && c <= 0x0C7F)) {
+            if ((c >= 0x0900 && c <= 0x0DFF) || (c >= 0x0600 && c <= 0x06FF)) {
                 return true;
             }
         }

@@ -148,48 +148,104 @@ void fennec_position_floating_panel(void *ns_window_ptr, double width, double he
     }
 }
 
-/// Native macOS CoreGraphics Cmd+V paste (uses real kVK_ANSI_V = 9, NOT Unicode keycode 0!).
-/// Returns 1 if posted with Accessibility trust, 0 if Accessibility is not yet granted.
-int fennec_paste_cmd_v(void) {
-    if (!AXIsProcessTrusted()) {
-        return 0;
+int fennec_is_text_input_focused(void);
+
+static void post_cmd_v(void) {
+    // A private source ignores keys the user is still holding, such as fn
+    CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStatePrivate);
+    for (int down = 1; down >= 0; down--) {
+        CGEventRef e = CGEventCreateKeyboardEvent(src, (CGKeyCode)9 /* V */, down);
+        if (!e) continue;
+        CGEventSetFlags(e, kCGEventFlagMaskCommand);
+        CGEventPost(kCGSessionEventTap, e);
+        CFRelease(e);
+        if (down) usleep(6000);
     }
-    CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
-    CGEventRef vDown = CGEventCreateKeyboardEvent(src, (CGKeyCode)9 /* kVK_ANSI_V */, true);
-    CGEventRef vUp = CGEventCreateKeyboardEvent(src, (CGKeyCode)9 /* kVK_ANSI_V */, false);
-    if (!vDown || !vUp) {
-        if (vDown) CFRelease(vDown);
-        if (vUp) CFRelease(vUp);
-        if (src) CFRelease(src);
-        return -1;
-    }
-    CGEventSetFlags(vDown, kCGEventFlagMaskCommand);
-    CGEventSetFlags(vUp, kCGEventFlagMaskCommand);
-    CGEventPost(kCGAnnotatedSessionEventTap, vDown);
-    usleep(8000);
-    CGEventPost(kCGAnnotatedSessionEventTap, vUp);
-    CFRelease(vDown);
-    CFRelease(vUp);
     if (src) CFRelease(src);
-    return 1;
 }
 
-/// Prompts macOS to request Accessibility permission and opens Privacy & Security -> Accessibility.
-int fennec_prompt_accessibility_permission(void) {
-    if (AXIsProcessTrusted()) {
-        return 1;
-    }
-    NSDictionary *opts = @{ (__bridge id)kAXTrustedCheckOptionPrompt : @YES };
-    Boolean trusted = AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)opts);
-    if (!trusted) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            NSURL *url = [NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"];
-            if (url) {
-                [[NSWorkspace sharedWorkspace] openURL:url];
+/// Types `utf8` into the focused field by pasting it, then puts back whatever was on the clipboard,
+/// including pictures and files.
+/// Returns 1 = pasted, 0 = Accessibility is off, 2 = nothing to type into. In the last two cases the
+/// text is left on the clipboard.
+int fennec_paste_text(const char *utf8) {
+    NSString *text = utf8 ? [NSString stringWithUTF8String:utf8] : nil;
+    if (text.length == 0) return 2;
+    bool trusted = AXIsProcessTrusted();
+    int focused = trusted ? fennec_is_text_input_focused() : -1;
+
+    __block int result = 1;
+    dispatch_block_t work = ^{
+        NSPasteboard *pb = NSPasteboard.generalPasteboard;
+        if (!trusted || focused == 0) {
+            [pb clearContents];
+            [pb setString:text forType:NSPasteboardTypeString];
+            result = trusted ? 2 : 0;
+            return;
+        }
+        NSMutableArray<NSPasteboardItem *> *saved = [NSMutableArray array];
+        for (NSPasteboardItem *item in pb.pasteboardItems) {
+            NSPasteboardItem *copy = [NSPasteboardItem new];
+            for (NSPasteboardType type in item.types) {
+                NSData *d = [item dataForType:type];
+                if (d) [copy setData:d forType:type];
             }
+            [saved addObject:copy];
+        }
+        [pb clearContents];
+        NSPasteboardItem *item = [NSPasteboardItem new];
+        [item setString:text forType:NSPasteboardTypeString];
+        // Clipboard managers skip items marked like this
+        [item setData:[NSData data] forType:@"org.nspasteboard.TransientType"];
+        [pb writeObjects:@[ item ]];
+        NSInteger ours = pb.changeCount;
+        post_cmd_v();
+        // Slow apps read the clipboard late, so wait before restoring it. Skip if something new was copied.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1200 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+            if (pb.changeCount != ours) return;
+            [pb clearContents];
+            if (saved.count) [pb writeObjects:saved];
         });
-    }
-    return trusted ? 1 : 0;
+    };
+    if (NSThread.isMainThread) work();
+    else dispatch_sync(dispatch_get_main_queue(), work);
+    return result;
+}
+
+double fennec_idle_seconds(void) {
+    return CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateHIDSystemState, kCGAnyInputEventType);
+}
+
+/// Keeps the app fully awake while its window is hidden, so dictation starts at once.
+static id g_activity;
+void fennec_stay_responsive(void) {
+    g_activity = [NSProcessInfo.processInfo
+        beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical
+                          reason:@"Waiting for the voice key"];
+}
+
+/// Asks macOS to let Fennec type, and opens the right settings page. Called only when the user asks.
+/// Returns 1 if it is already allowed.
+int fennec_prompt_accessibility_permission(void) {
+    if (AXIsProcessTrusted()) return 1;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        // After an update, macOS keeps listing the old version as allowed while blocking the new one,
+        // and switching it on again does nothing. Removing our own old entry makes the question work.
+        NSString *me = NSBundle.mainBundle.bundleIdentifier;
+        if (me.length) {
+            NSTask *reset = [NSTask new];
+            reset.executableURL = [NSURL fileURLWithPath:@"/usr/bin/tccutil"];
+            reset.arguments = @[ @"reset", @"Accessibility", me ];
+            reset.standardOutput = reset.standardError = NSFileHandle.fileHandleWithNullDevice;
+            if ([reset launchAndReturnError:nil]) [reset waitUntilExit];
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)@{ (__bridge id)kAXTrustedCheckOptionPrompt : @YES });
+            [NSWorkspace.sharedWorkspace
+                openURL:[NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"]];
+        });
+    });
+    return 0;
 }
 
 /// Zero-subprocess (<0.05ms) in-memory frontmost application display name via NSWorkspace.
@@ -389,6 +445,10 @@ int fennec_list_active_audio_clients(char *out_buf, int buf_len) {
 //   4 = CANCEL             (brief single tap < 280ms with no 2nd tap OR Escape in hands-free)
 typedef void (*FennecHotkeyCallback)(int action);
 
+void fennec_bar_listening(bool hands_free);
+void fennec_bar_working(void);
+void fennec_bar_hide(void);
+
 enum {
     HK_IDLE = 0,
     HK_HOLDING = 1,
@@ -402,9 +462,9 @@ static CFMachPortRef g_event_tap = NULL;
 static dispatch_queue_t g_hk_queue = NULL;
 
 // Trigger configuration (atomic / mutated under g_hk_queue)
-static volatile int g_trigger_key_code = 50;       // Default: key below Esc (₹ / ` on ANSI India)
-static volatile bool g_trigger_is_modifier = false;
-static volatile bool g_trigger_match_iso = true;   // Also accept keyCode 10 (§ below Esc on ISO)
+static volatile int g_trigger_key_code = 63;       // Default: fn / Globe
+static volatile bool g_trigger_is_modifier = true;
+static volatile bool g_trigger_match_iso = false;  // Also accept keyCode 10 (§ below Esc on ISO)
 static volatile bool g_trigger_paused = false;     // Temporarily paused while binding key in Settings
 
 // State machine variables (accessed strictly on g_hk_queue or event tap synchronized via queue)
@@ -475,17 +535,23 @@ static void handle_trigger_down(void) {
         if (g_hk_state == HK_IDLE) {
             g_hk_state = HK_HOLDING;
             g_press_down_ms = now;
-            g_tap_generation++;
-            emit_hk_action(1); // START_HOLD (instant 0ms start!)
+            uint64_t my_gen = ++g_tap_generation;
+            emit_hk_action(1); // START_HOLD: the microphone opens right away
+            // The bar waits a moment, so a stray tap or fn+arrow does not flash it
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 130 * NSEC_PER_MSEC), g_hk_queue, ^{
+                if (g_hk_state == HK_HOLDING && g_tap_generation == my_gen) fennec_bar_listening(false);
+            });
         } else if (g_hk_state == HK_WAIT_SECOND_TAP) {
             // Second tap arrived inside 360ms grace window -> LOCK HANDS-FREE!
             g_hk_state = HK_HANDS_FREE_PRESS2;
             g_tap_generation++; // cancels pending single-tap cancel timer!
             emit_hk_action(2); // LOCK_HANDS_FREE
+            fennec_bar_listening(true);
         } else if (g_hk_state == HK_HANDS_FREE) {
             // Single tap while hands-free -> STOP & INSERT!
             g_hk_state = HK_IDLE;
             g_tap_generation++;
+            fennec_bar_working();
             emit_hk_action(3); // STOP_AND_INSERT
         }
     });
@@ -500,7 +566,8 @@ static void handle_trigger_up(void) {
                 // Push-to-Talk hold released -> STOP & INSERT!
                 g_hk_state = HK_IDLE;
                 g_tap_generation++;
-                emit_hk_action(3); // STOP_AND_INSERT
+                fennec_bar_working();
+            emit_hk_action(3); // STOP_AND_INSERT
             } else {
                 // Quick tap #1 (< 280ms): stay listening briefly in case Tap #2 locks Hands-Free
                 g_hk_state = HK_WAIT_SECOND_TAP;
@@ -512,7 +579,8 @@ static void handle_trigger_up(void) {
                         if (g_hk_state == HK_WAIT_SECOND_TAP && g_tap_generation == my_gen) {
                             // No 2nd tap -> discard accidental brief tap cleanly
                             g_hk_state = HK_IDLE;
-                            emit_hk_action(4); // CANCEL
+                            fennec_bar_hide();
+                emit_hk_action(4); // CANCEL
                         }
                     }
                 );
@@ -521,6 +589,26 @@ static void handle_trigger_up(void) {
             // Releasing the 2nd tap keeps recording running in HANDS-FREE mode!
             g_hk_state = HK_HANDS_FREE;
         }
+    });
+}
+
+/// Another key was pressed while the trigger was held: that is a shortcut such as fn+Delete, not speech.
+static void cancel_if_holding(void) {
+    dispatch_async(g_hk_queue, ^{
+        if (g_hk_state != HK_HOLDING && g_hk_state != HK_WAIT_SECOND_TAP) return;
+        g_hk_state = HK_IDLE;
+        g_tap_generation++;
+        fennec_bar_hide();
+        emit_hk_action(4);
+    });
+}
+
+/// Dictation was started or ended by a button instead of the key, so keep the key in step with it.
+void fennec_set_hands_free(bool on) {
+    if (!g_hk_queue) return;
+    dispatch_async(g_hk_queue, ^{
+        g_hk_state = on ? HK_HANDS_FREE : HK_IDLE;
+        g_tap_generation++;
     });
 }
 
@@ -576,6 +664,7 @@ static CGEventRef hotkey_tap_callback(
             if (g_hk_state == HK_HANDS_FREE) {
                 g_hk_state = HK_IDLE;
                 g_tap_generation++;
+                fennec_bar_hide();
                 emit_hk_action(4); // CANCEL
             }
         });
@@ -584,6 +673,7 @@ static CGEventRef hotkey_tap_callback(
 
     // Modifier trigger mode (e.g. Right Option, Right Command, Right Control, Fn, CapsLock)
     if (g_trigger_is_modifier) {
+        if (type == kCGEventKeyDown) cancel_if_holding();
         if (type == kCGEventFlagsChanged && matches_trigger_code(keyCode)) {
             CGEventFlags mask = modifier_flag_for_keycode(g_trigger_key_code);
             bool nowDown = (flags & mask) != 0;
@@ -594,6 +684,9 @@ static CGEventRef hotkey_tap_callback(
                 g_mod_currently_down = false;
                 handle_trigger_up();
             }
+            // fn has no job of its own, so keep it from every other app. Option, Command and the
+            // like must pass through or normal shortcuts would break.
+            if (g_trigger_key_code == 63) return NULL;
         }
         return event;
     }
@@ -631,45 +724,67 @@ static CGEventRef hotkey_tap_callback(
     return event;
 }
 
+static CFMachPortRef create_first_tap(void) {
+    CGEventMask mask = CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventKeyUp) | CGEventMaskBit(kCGEventFlagsChanged);
+    // The hardware level comes before every app that listens at the session level. Within a level the
+    // newest listener is asked first.
+    CFMachPortRef tap = CGEventTapCreate(kCGHIDEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault, mask, hotkey_tap_callback, NULL);
+    if (!tap) tap = CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault, mask, hotkey_tap_callback, NULL);
+    return tap;
+}
+
+/// How many other apps listen for keys at the hardware level, where they could get in front of us.
+static uint32_t rival_taps(void) {
+    CGEventTapInformation taps[64];
+    uint32_t n = 0, rivals = 0;
+    if (CGGetEventTapList(64, taps, &n) != kCGErrorSuccess) return 0;
+    for (uint32_t i = 0; i < n; i++) {
+        if (taps[i].tapPoint == kCGHIDEventTap && taps[i].tappingProcess != getpid() &&
+            (taps[i].eventsOfInterest & CGEventMaskBit(kCGEventFlagsChanged))) {
+            rivals += 1 + (uint32_t)taps[i].eventTapID % 9973; // changes when a rival restarts, too
+        }
+    }
+    return rivals;
+}
+
 void fennec_start_hotkey_tap(FennecHotkeyCallback cb) {
     g_hk_callback = cb;
     if (!g_hk_queue) {
-        g_hk_queue = dispatch_queue_create("com.fennec.hotkey.state", DISPATCH_QUEUE_SERIAL);
+        g_hk_queue = dispatch_queue_create_with_target(
+            "com.fennec.hotkey.state", DISPATCH_QUEUE_SERIAL, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0));
     }
+    NSThread *thread = [[NSThread alloc] initWithBlock:^{
+        // Works as soon as Accessibility is allowed, without a restart
+        while (!AXIsProcessTrusted()) [NSThread sleepForTimeInterval:1.0];
 
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        // Wait cleanly if user hasn't granted Accessibility yet — zero restart required once granted!
-        while (!AXIsProcessTrusted()) {
-            [NSThread sleepForTimeInterval:2.0];
+        uint32_t seen = 0;
+        CFRunLoopSourceRef source = NULL;
+        while (true) {
+            uint32_t rivals = rival_taps();
+            bool dead = g_event_tap && !CGEventTapIsEnabled(g_event_tap);
+            // Step back in front whenever another app has added a listener, but never mid-dictation
+            if (!g_event_tap || dead || (rivals != seen && g_hk_state == HK_IDLE)) {
+                CFMachPortRef next = create_first_tap();
+                if (next) {
+                    if (source) {
+                        CFRunLoopRemoveSource(CFRunLoopGetCurrent(), source, kCFRunLoopCommonModes);
+                        CFRelease(source);
+                    }
+                    if (g_event_tap) {
+                        CFMachPortInvalidate(g_event_tap);
+                        CFRelease(g_event_tap);
+                    }
+                    g_event_tap = next;
+                    source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, next, 0);
+                    CFRunLoopAddSource(CFRunLoopGetCurrent(), source, kCFRunLoopCommonModes);
+                    CGEventTapEnable(next, true);
+                }
+                seen = rivals;
+            }
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 3.0, false);
         }
-
-        CGEventMask mask =
-            CGEventMaskBit(kCGEventKeyDown) |
-            CGEventMaskBit(kCGEventKeyUp) |
-            CGEventMaskBit(kCGEventFlagsChanged);
-
-        CFMachPortRef tap = CGEventTapCreate(
-            kCGSessionEventTap,
-            kCGHeadInsertEventTap,
-            kCGEventTapOptionDefault,
-            mask,
-            hotkey_tap_callback,
-            NULL
-        );
-
-        if (!tap) {
-            fprintf(stderr, "[Fennec] CGEventTapCreate returned NULL (check Accessibility permission)\n");
-            return;
-        }
-
-        g_event_tap = tap;
-        CFRunLoopSourceRef source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0);
-        CFRunLoopAddSource(CFRunLoopGetCurrent(), source, kCFRunLoopCommonModes);
-        CGEventTapEnable(tap, true);
-        CFRunLoopRun();
-
-        CFRelease(source);
-        CFRelease(tap);
-        g_event_tap = NULL;
-    });
+    }];
+    thread.name = @"fennec-voice-key";
+    thread.qualityOfService = NSQualityOfServiceUserInteractive;
+    [thread start];
 }

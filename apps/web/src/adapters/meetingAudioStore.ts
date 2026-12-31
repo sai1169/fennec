@@ -1,5 +1,7 @@
-import { openDB, type DBSchema } from "idb";
+import { openDB, type DBSchema, type IDBPDatabase } from "idb";
 import { uint8ArrayToBase64, type CloudAudioChunkDoc } from "@voicelog/core";
+import { compactAudio } from "./compactAudio";
+import { buildZip } from "./zip";
 
 export type StoredAudioChannel = "me" | "others" | "mixed";
 export type AudioPlaybackTrack = "mix" | "others" | "me";
@@ -16,24 +18,68 @@ export interface StoredMeetingAudioChunk {
   createdAt: number;
 }
 
+/** `unknown` marks audio saved before upload tracking existed; it is checked against the cloud once. */
+export type AudioUploadStatus = "pending" | "uploaded" | "unknown";
+
+export interface AudioUploadState {
+  id: string;
+  sessionId: string;
+  status: AudioUploadStatus;
+  sizeBytes: number;
+}
+
 interface MeetingAudioDB extends DBSchema {
   audioChunks: {
     key: string;
     value: StoredMeetingAudioChunk;
     indexes: { "by-session": string };
   };
+  uploads: {
+    key: string;
+    value: AudioUploadState;
+    indexes: { "by-session": string; "by-status": AudioUploadStatus };
+  };
 }
 
 const DB_NAME = "fennec_meeting_audio_v1";
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 
-function getDb() {
-  return openDB<MeetingAudioDB>(DB_NAME, DB_VERSION, {
-    upgrade(db) {
-      const store = db.createObjectStore("audioChunks", { keyPath: "id" });
-      store.createIndex("by-session", "sessionId");
-    },
-  });
+let dbPromise: Promise<IDBPDatabase<MeetingAudioDB>> | null = null;
+
+function getDb(): Promise<IDBPDatabase<MeetingAudioDB>> {
+  if (!dbPromise) {
+    dbPromise = openDB<MeetingAudioDB>(DB_NAME, DB_VERSION, {
+      async upgrade(db, oldVersion, _newVersion, tx) {
+        if (oldVersion < 1) {
+          const store = db.createObjectStore("audioChunks", { keyPath: "id" });
+          store.createIndex("by-session", "sessionId");
+        }
+        const uploads = db.createObjectStore("uploads", { keyPath: "id" });
+        uploads.createIndex("by-session", "sessionId");
+        uploads.createIndex("by-status", "status");
+        if (oldVersion >= 1) {
+          let cursor = await tx.objectStore("audioChunks").openCursor();
+          while (cursor) {
+            const c = cursor.value;
+            void tx.objectStore("uploads").put({
+              id: c.id,
+              sessionId: c.sessionId,
+              status: "unknown",
+              sizeBytes: c.audioBytes?.byteLength ?? 0,
+            });
+            cursor = await cursor.continue();
+          }
+        }
+      },
+      terminated() {
+        dbPromise = null;
+      },
+    }).catch((err) => {
+      dbPromise = null;
+      throw err;
+    });
+  }
+  return dbPromise;
 }
 
 export function inferAudioChunkChannel(chunk: Pick<StoredMeetingAudioChunk, "id" | "channel">): StoredAudioChannel {
@@ -43,19 +89,66 @@ export function inferAudioChunkChannel(chunk: Pick<StoredMeetingAudioChunk, "id"
   return "mixed";
 }
 
+/** Rejects when the audio could not be saved, so the caller can keep its queued copy. */
 export async function saveMeetingAudioChunk(
-  chunk: Omit<StoredMeetingAudioChunk, "createdAt">
+  chunk: Omit<StoredMeetingAudioChunk, "createdAt"> & { createdAt?: number },
+  uploadStatus: AudioUploadStatus = "pending"
 ): Promise<void> {
-  try {
-    const db = await getDb();
-    await db.put("audioChunks", {
-      ...chunk,
-      channel: chunk.channel ?? inferAudioChunkChannel(chunk),
-      createdAt: Date.now(),
+  const db = await getDb();
+  const tx = db.transaction(["audioChunks", "uploads"], "readwrite");
+  const existing = await tx.objectStore("audioChunks").get(chunk.id);
+  await tx.objectStore("audioChunks").put({
+    ...chunk,
+    channel: chunk.channel ?? inferAudioChunkChannel(chunk),
+    // createdAt is immutable in the cloud rules, so saving a chunk again must not change it.
+    createdAt: existing?.createdAt ?? chunk.createdAt ?? Date.now(),
+  });
+  if (!existing || uploadStatus === "uploaded") {
+    await tx.objectStore("uploads").put({
+      id: chunk.id,
+      sessionId: chunk.sessionId,
+      status: uploadStatus,
+      sizeBytes: chunk.audioBytes.byteLength,
     });
-  } catch {
-    // Quota or private-browsing IndexedDB failure — never block transcription
   }
+  await tx.done;
+}
+
+export async function listAudioUploads(status: AudioUploadStatus): Promise<AudioUploadState[]> {
+  return (await getDb()).getAllFromIndex("uploads", "by-status", status);
+}
+
+export async function getMeetingAudioChunk(id: string): Promise<StoredMeetingAudioChunk | undefined> {
+  return (await getDb()).get("audioChunks", id);
+}
+
+export async function setAudioUploadStatus(ids: string[], status: AudioUploadStatus): Promise<void> {
+  const db = await getDb();
+  const tx = db.transaction("uploads", "readwrite");
+  for (const id of ids) {
+    const cur = await tx.store.get(id);
+    if (cur) await tx.store.put({ ...cur, status });
+  }
+  await tx.done;
+}
+
+export interface AudioStorageStats {
+  chunks: number;
+  uploaded: number;
+  bytes: number;
+}
+
+/** Totals for one meeting, or for everything on this device when no session is given. */
+export async function getAudioStorageStats(sessionId?: string): Promise<AudioStorageStats> {
+  const db = await getDb();
+  const rows = sessionId
+    ? await db.getAllFromIndex("uploads", "by-session", sessionId)
+    : await db.getAll("uploads");
+  return {
+    chunks: rows.length,
+    uploaded: rows.filter((r) => r.status === "uploaded").length,
+    bytes: rows.reduce((sum, r) => sum + r.sizeBytes, 0),
+  };
 }
 
 export async function listMeetingAudioChunks(
@@ -75,10 +168,10 @@ export async function listMeetingAudioChunks(
 export async function deleteMeetingAudioForSession(sessionId: string): Promise<void> {
   try {
     const db = await getDb();
-    const tx = db.transaction("audioChunks", "readwrite");
-    const keys = await tx.store.index("by-session").getAllKeys(sessionId);
-    for (const k of keys) {
-      await tx.store.delete(k);
+    const tx = db.transaction(["audioChunks", "uploads"], "readwrite");
+    for (const name of ["audioChunks", "uploads"] as const) {
+      const store = tx.objectStore(name);
+      for (const k of await store.index("by-session").getAllKeys(sessionId)) await store.delete(k);
     }
     await tx.done;
   } catch {
@@ -170,7 +263,7 @@ function base64ToBytes(b64: string): Uint8Array {
 export function prepareAudioChunkForCloud(
   chunk: Omit<StoredMeetingAudioChunk, "createdAt"> & { createdAt?: number }
 ): CloudAudioChunkDoc[] {
-  const baseMime = chunk.mimeType.split(";")[0].trim().toLowerCase();
+  const baseMime = chunk.mimeType.split(";")[0].trim().toLowerCase().replace(/^audio\/(x-)?m4a$/, "audio/mp4");
   const safeMime = (
     baseMime === "audio/mp4" ||
     baseMime === "audio/wav" ||
@@ -251,6 +344,25 @@ export function prepareAudioChunkForCloud(
     });
   }
   return docs;
+}
+
+/**
+ * Like `prepareAudioChunkForCloud`, but also handles compressed chunks above the per-document
+ * limit by decoding and splitting them, so no part of a meeting is silently left out.
+ */
+export async function prepareAudioChunkForCloudAsync(
+  chunk: StoredMeetingAudioChunk
+): Promise<CloudAudioChunkDoc[]> {
+  chunk = await compactAudio(chunk);
+  const direct = prepareAudioChunkForCloud(chunk);
+  if (direct.length > 0 || chunk.audioBytes.byteLength === 0) return direct;
+  const pcm = await decodeChunkTo16k(chunk);
+  if (!pcm) return [];
+  return prepareAudioChunkForCloud({
+    ...chunk,
+    mimeType: "audio/wav",
+    audioBytes: encodePcm16WavWithRate(floatToPcm16Bytes(pcm), 16000),
+  });
 }
 
 export function encodePcm16BytesToMeetingWav(pcmBytes: Uint8Array, sampleRate = 16000): Uint8Array {
@@ -388,354 +500,230 @@ function resampleFloatTo16kMono(audioBuf: AudioBuffer): Float32Array {
   return out;
 }
 
+function floatToPcm16Bytes(samples: Float32Array): Uint8Array {
+  const out = new Int16Array(samples.length);
+  for (let i = 0; i < samples.length; i++) {
+    const v = Math.max(-1, Math.min(1, samples[i]));
+    out[i] = Math.round(v < 0 ? v * 32768 : v * 32767);
+  }
+  return new Uint8Array(out.buffer);
+}
+
+let sharedDecoder: BaseAudioContext | null = null;
+
+/** Decodes any stored chunk (m4a, webm, ogg, wav) to 16 kHz mono, or null if it is unreadable. */
+export async function decodeChunkTo16k(
+  chunk: Pick<StoredMeetingAudioChunk, "audioBytes">
+): Promise<Float32Array | null> {
+  if (isPcm16Wav16kMono(chunk.audioBytes)) {
+    const i16 = decodePcm16To16kSamples(chunk.audioBytes);
+    const out = new Float32Array(i16.length);
+    for (let i = 0; i < i16.length; i++) out[i] = i16[i] / 32768;
+    return out.length > 0 ? out : null;
+  }
+  if (typeof OfflineAudioContext === "undefined" || chunk.audioBytes.byteLength <= 128) return null;
+  // A 16 kHz context makes the browser resample properly while it decodes.
+  sharedDecoder ??= new OfflineAudioContext(1, 1, 16000);
+  try {
+    const copy = chunk.audioBytes.slice().buffer as ArrayBuffer;
+    return resampleFloatTo16kMono(await sharedDecoder.decodeAudioData(copy));
+  } catch {
+    return null;
+  }
+}
+
+const MERGE_GAP_SEC = 1.5;
+const PAUSE_BETWEEN_REGIONS_SEC = 0.35;
+const DECODE_AHEAD = 6;
+/** Beyond this, in-app playback uses 8 kHz speech quality to keep memory low. Downloads never do. */
+const COMPACT_PLAYBACK_AFTER_SEC = 2 * 3600;
+
 /**
- * Sample-accurate async audio builder for ALL formats (.m4a, .webm, .ogg, .wav) and BOTH
- * single-channel (Android/Web) and dual-channel (Mac/Windows Mic + System Audio) meetings!
+ * Builds one real-time WAV for a meeting of any length and format, single or dual channel.
  *
- * Why this eliminates audio <-> transcript desync:
- * 1. Measures every chunk's TRUE decoded audio duration via Web Audio `decodeAudioData`
- *    (instead of relying on estimated container durations that drift over silence-stripped chunks).
- * 2. Mixes `me` (Your Mic) and `others` (System/Call Audio) onto ONE true 1× real-time WAV timeline
- *    even when Mac stores them as separate `.m4a` chunks!
- * 3. Builds piecewise-exact `chunkOffsets` regions so forward seek and live playhead highlight stay
- *    locked to the exact spoken word (±0.02s).
+ * Chunks are decoded a few at a time and finished audio is written out as it goes, so memory
+ * stays flat for an all-day meeting. Every chunk's true decoded length is measured, `me` and
+ * `others` are mixed on one timeline, long silences are shortened, and `chunkOffsets` maps
+ * playback seconds to meeting seconds exactly.
  */
 export async function buildUnifiedPlayableMeetingAudio(
   chunks: StoredMeetingAudioChunk[],
-  requestedTrack: AudioPlaybackTrack = "mix"
+  requestedTrack: AudioPlaybackTrack = "mix",
+  opts: { fullQuality?: boolean; onProgress?: (fraction: number) => void } = {}
 ): Promise<StitchedMeetingAudio | null> {
   if (chunks.length === 0) return null;
+  const hasDualChannels =
+    chunks.some((c) => inferAudioChunkChannel(c) === "me") &&
+    chunks.some((c) => inferAudioChunkChannel(c) === "others");
+  const items = chunks
+    .filter((c) => !hasDualChannels || requestedTrack === "mix" || inferAudioChunkChannel(c) === requestedTrack)
+    .sort((a, b) => a.startOffsetSec - b.startOffsetSec || a.chunkIndex - b.chunkIndex);
 
-  const hasMe = chunks.some((c) => inferAudioChunkChannel(c) === "me");
-  const hasOthers = chunks.some((c) => inferAudioChunkChannel(c) === "others");
-  const hasDualChannels = hasMe && hasOthers;
+  const speechSec = items.reduce((sum, c) => sum + Math.max(0, c.endOffsetSec - c.startOffsetSec), 0);
+  const step = !opts.fullQuality && speechSec > COMPACT_PLAYBACK_AFTER_SEC ? 2 : 1;
+  const outRate = 16000 / step;
 
-  const selected =
-    hasDualChannels && requestedTrack !== "mix"
-      ? chunks.filter((c) => inferAudioChunkChannel(c) === (requestedTrack === "me" ? "me" : "others"))
-      : chunks;
-  const activeChunks = selected.length > 0 ? selected : chunks;
+  const regions: AudioTimelineRegion[] = [];
+  const blobParts: Blob[] = [];
+  let totalOutSamples = 0;
+  // Mix buffer covering playback samples [bufStart, bufStart + bufLen)
+  let buf = new Float32Array(16000 * 60);
+  let bufStart = 0;
+  let bufLen = 0;
 
-  // Guard huge multi-hour meetings (>180 chunks) from excessive single-buffer RAM; fall back gracefully
-  if (activeChunks.length > 180) {
-    return buildPlayableMeetingAudio(chunks, requestedTrack);
-  }
+  const ensure = (len: number) => {
+    if (len > buf.length) {
+      const grown = new Float32Array(Math.max(len, buf.length * 2));
+      grown.set(buf.subarray(0, bufLen));
+      buf = grown;
+    }
+    bufLen = Math.max(bufLen, len);
+  };
+  const flushUntil = (absSample: number) => {
+    const count = Math.floor(Math.min(bufLen, absSample - bufStart) / step) * step;
+    if (count <= 0) return;
+    let done = buf.subarray(0, count);
+    if (step === 2) {
+      const half = new Float32Array(count / 2);
+      for (let i = 0; i < half.length; i++) half[i] = (done[i * 2] + done[i * 2 + 1]) / 2;
+      done = half;
+    }
+    const bytes = floatToPcm16Bytes(done);
+    blobParts.push(new Blob([bytes as Uint8Array<ArrayBuffer>]));
+    totalOutSamples += done.length;
+    buf.copyWithin(0, count, bufLen);
+    buf.fill(0, bufLen - count, bufLen);
+    bufStart += count;
+    bufLen -= count;
+  };
 
-  const AudioCtxCtor =
-    typeof window !== "undefined"
-      ? window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
-      : undefined;
-
-  let audioCtx: AudioContext | null = null;
-  const decodedItems: Array<{
-    chunk: StoredMeetingAudioChunk;
-    ch: StoredAudioChannel;
-    origStart: number;
-    origEnd: number;
-    pcm16k: Float32Array;
-  }> = [];
-
-  try {
-    for (const c of activeChunks) {
-      const ch = inferAudioChunkChannel(c);
-      let pcm16k: Float32Array | null = null;
-
-      if (isPcm16Wav16kMono(c.audioBytes)) {
-        const i16 = decodePcm16To16kSamples(c.audioBytes);
-        if (i16.length > 0) {
-          pcm16k = new Float32Array(i16.length);
-          for (let i = 0; i < i16.length; i++) pcm16k[i] = i16[i] / 32768;
-        }
-      } else if (AudioCtxCtor && c.audioBytes.byteLength > 128) {
-        if (!audioCtx) {
-          audioCtx = new AudioCtxCtor();
-        }
-        try {
-          const copy = new ArrayBuffer(c.audioBytes.byteLength);
-          new Uint8Array(copy).set(c.audioBytes);
-          const decodedBuf = await audioCtx.decodeAudioData(copy);
-          pcm16k = resampleFloatTo16kMono(decodedBuf);
-        } catch {
-          pcm16k = null;
-        }
+  const decoding = new Map<number, Promise<Float32Array | null>>();
+  let region: AudioTimelineRegion | null = null;
+  for (let i = 0; i < items.length; i++) {
+    for (let k = i; k < Math.min(items.length, i + DECODE_AHEAD); k++) {
+      if (!decoding.has(k)) decoding.set(k, decodeChunkTo16k(items[k]));
+    }
+    const pcm = await decoding.get(i)!;
+    decoding.delete(i);
+    if (pcm && pcm.length >= 160) {
+      const start = Math.max(0, items[i].startOffsetSec);
+      const end = start + pcm.length / 16000;
+      if (region && start <= region.originalStartSec + region.durationSec + MERGE_GAP_SEC) {
+        region.durationSec = Math.max(region.durationSec, end - region.originalStartSec);
+      } else {
+        region = {
+          chunkIndex: items[i].chunkIndex,
+          originalStartSec: start,
+          playbackStartSec: region
+            ? region.playbackStartSec + region.durationSec + PAUSE_BETWEEN_REGIONS_SEC
+            : 0,
+          durationSec: end - start,
+        };
+        regions.push(region);
       }
-
-      if (pcm16k && pcm16k.length >= 160) {
-        const origStart = Math.max(0, c.startOffsetSec);
-        const realDur = pcm16k.length / 16000;
-        decodedItems.push({
-          chunk: c,
-          ch,
-          origStart,
-          origEnd: origStart + realDur,
-          pcm16k,
-        });
-      }
+      const at = Math.round((region.playbackStartSec + start - region.originalStartSec) * 16000);
+      const rel = at - bufStart;
+      ensure(rel + pcm.length);
+      const weight =
+        hasDualChannels && requestedTrack === "mix"
+          ? inferAudioChunkChannel(items[i]) === "me"
+            ? 0.72
+            : 0.88
+          : 1;
+      for (let n = Math.max(0, -rel); n < pcm.length; n++) buf[rel + n] += pcm[n] * weight;
     }
-  } finally {
-    if (audioCtx) {
-      await audioCtx.close().catch(() => {});
+    // Later chunks start no earlier than the next one, so everything before it is final.
+    if (region && i + 1 < items.length) {
+      const nextStart = Math.max(0, items[i + 1].startOffsetSec);
+      const regionEnd = region.originalStartSec + region.durationSec;
+      const safeOriginal = Math.min(nextStart, regionEnd) - region.originalStartSec;
+      flushUntil(Math.floor((region.playbackStartSec + Math.max(0, safeOriginal)) * 16000));
     }
+    opts.onProgress?.((i + 1) / items.length);
   }
+  flushUntil(Number.MAX_SAFE_INTEGER);
 
-  if (decodedItems.length === 0) {
-    return buildPlayableMeetingAudio(chunks, requestedTrack);
-  }
+  if (regions.length === 0) return buildContainerPlayback(items, hasDualChannels, requestedTrack);
 
-  decodedItems.sort((a, b) => a.origStart - b.origStart || a.chunk.chunkIndex - b.chunk.chunkIndex);
-
-  // Merge overlapping or contiguous chunks (gap <= 1.5s) into contiguous 1× timeline regions
-  const MERGE_GAP_SEC = 1.5;
-  const PAUSE_BETWEEN_REGIONS_SEC = 0.35;
-  const regions: Array<{
-    chunkIndex: number;
-    originalStartSec: number;
-    originalEndSec: number;
-    playbackStartSec: number;
-    durationSec: number;
-    items: typeof decodedItems;
-  }> = [];
-
-  for (const item of decodedItems) {
-    const prev = regions[regions.length - 1];
-    if (prev && item.origStart <= prev.originalEndSec + MERGE_GAP_SEC) {
-      prev.originalEndSec = Math.max(prev.originalEndSec, item.origEnd);
-      prev.durationSec = Math.max(0.1, prev.originalEndSec - prev.originalStartSec);
-      prev.items.push(item);
-    } else {
-      const playbackStartSec = prev
-        ? prev.playbackStartSec + prev.durationSec + PAUSE_BETWEEN_REGIONS_SEC
-        : 0;
-      regions.push({
-        chunkIndex: item.chunk.chunkIndex,
-        originalStartSec: item.origStart,
-        originalEndSec: item.origEnd,
-        playbackStartSec,
-        durationSec: Math.max(0.1, item.origEnd - item.origStart),
-        items: [item],
-      });
-    }
-  }
-
-  const lastRegion = regions[regions.length - 1];
-  const totalPlaybackSec = lastRegion.playbackStartSec + lastRegion.durationSec;
-
-  // Cap single mixed WAV to 60 minutes (115 MB) for smooth browser memory behavior
-  if (totalPlaybackSec > 3600) {
-    return buildPlayableMeetingAudio(chunks, requestedTrack);
-  }
-
-  const totalSamples = Math.max(1600, Math.ceil(totalPlaybackSec * 16000));
-  const accum = new Float32Array(totalSamples);
-
-  for (const reg of regions) {
-    for (const item of reg.items) {
-      const relSec = Math.max(0, item.origStart - reg.originalStartSec);
-      const dstOffset = Math.round((reg.playbackStartSec + relSec) * 16000);
-      const weight = hasDualChannels && requestedTrack === "mix" ? (item.ch === "me" ? 0.72 : 0.88) : 1.0;
-      const limit = Math.min(item.pcm16k.length, totalSamples - dstOffset);
-      for (let i = 0; i < limit; i++) {
-        accum[dstOffset + i] += item.pcm16k[i] * weight;
-      }
-    }
-  }
-
-  const pcm16Out = new Int16Array(totalSamples);
-  for (let i = 0; i < totalSamples; i++) {
-    // Gentle soft-clipping protects peaks when Me & Remote overlap simultaneously
-    const v = Math.max(-1, Math.min(1, accum[i]));
-    pcm16Out[i] = v < 0 ? Math.round(v * 32768) : Math.round(v * 32767);
-  }
-
-  const wavOut = encodePcm16Wav(new Uint8Array(pcm16Out.buffer));
+  const header = encodePcm16WavWithRate(new Uint8Array(0), outRate);
+  const dv = new DataView(header.buffer);
+  dv.setUint32(4, 36 + totalOutSamples * 2, true);
+  dv.setUint32(40, totalOutSamples * 2, true);
   return {
-    blob: new Blob([wavOut.buffer as ArrayBuffer], { type: "audio/wav" }),
+    blob: new Blob([header as Uint8Array<ArrayBuffer>, ...blobParts], { type: "audio/wav" }),
     mimeType: "audio/wav",
     extension: "wav",
-    totalDurationSec: totalSamples / 16000,
+    totalDurationSec: totalOutSamples / outRate,
     hasDualChannels,
     activeTrack: requestedTrack,
-    chunkOffsets: regions.map((r) => ({
-      chunkIndex: r.chunkIndex,
-      originalStartSec: r.originalStartSec,
-      playbackStartSec: r.playbackStartSec,
-      durationSec: r.durationSec,
-    })),
+    chunkOffsets: regions,
   };
 }
 
-function encodePcm16Wav(pcmBytes: Uint8Array): Uint8Array {
-  const out = new Uint8Array(44 + pcmBytes.byteLength);
-  const dv = new DataView(out.buffer);
-  out.set([0x52, 0x49, 0x46, 0x46], 0); // RIFF
-  dv.setUint32(4, 36 + pcmBytes.byteLength, true);
-  out.set([0x57, 0x41, 0x56, 0x45, 0x66, 0x6d, 0x74, 0x20], 8); // WAVEfmt
-  dv.setUint32(16, 16, true);
-  dv.setUint16(20, 1, true); // PCM
-  dv.setUint16(22, 1, true); // mono
-  dv.setUint32(24, 16000, true); // 16kHz
-  dv.setUint32(28, 32000, true); // byteRate
-  dv.setUint16(32, 2, true); // blockAlign
-  dv.setUint16(34, 16, true); // bitsPerSample
-  out.set([0x64, 0x61, 0x74, 0x61], 36); // data
-  dv.setUint32(40, pcmBytes.byteLength, true);
-  out.set(pcmBytes, 44);
-  return out;
-}
-
-/**
- * Builds 1x real-time playable meeting audio from stored chunks without double-voice concatenation.
- * - For dual-channel PCM WAV recordings, `"mix"` overlays `me` & `others` on the true wall-clock timeline.
- * - For container formats (M4A/WebM), selects the requested channel (`others` by default when dual-channel)
- *   so `-mic-` and `-sys-` are NEVER played back-to-back at 2x length.
- */
-export function buildPlayableMeetingAudio(
-  chunks: StoredMeetingAudioChunk[],
-  requestedTrack: AudioPlaybackTrack = "mix"
-): StitchedMeetingAudio | null {
-  if (chunks.length === 0) return null;
-
-  const hasMe = chunks.some((c) => inferAudioChunkChannel(c) === "me");
-  const hasOthers = chunks.some((c) => inferAudioChunkChannel(c) === "others");
-  const hasDualChannels = hasMe && hasOthers;
-
-  const wavChunks = chunks.filter((c) => isPcm16Wav16kMono(c.audioBytes));
-  if (wavChunks.length > 0) {
-    // When mixing both channels on PCM WAV, align `me` and `others` on ONE true 1x timeline!
-    if (requestedTrack === "mix" && hasDualChannels) {
-      let maxEndSample = 0;
-      const decoded: Array<{
-        chunk: StoredMeetingAudioChunk;
-        ch: StoredAudioChannel;
-        startSample: number;
-        pcmView: Int16Array;
-      }> = [];
-
-      for (const c of wavChunks) {
-        const ch = inferAudioChunkChannel(c);
-        const startSample = Math.max(0, Math.round(c.startOffsetSec * 16000));
-        const pcmView = decodePcm16To16kSamples(c.audioBytes);
-        maxEndSample = Math.max(maxEndSample, startSample + pcmView.length);
-        decoded.push({ chunk: c, ch, startSample, pcmView });
-      }
-
-      // Cap giant multi-hour mix buffers safely (~16kHz*2 bytes = 1.92MB/min, e.g. 12 hrs max)
-      const safeSamples = Math.min(maxEndSample, 16000 * 3600 * 12);
-      const accum = new Float32Array(safeSamples);
-      for (const item of decoded) {
-        const weight = item.ch === "me" ? 0.55 : 0.85;
-        const limit = Math.min(item.pcmView.length, safeSamples - item.startSample);
-        for (let i = 0; i < limit; i++) {
-          accum[item.startSample + i] += (item.pcmView[i] / 32768) * weight;
-        }
-      }
-
-      const pcm16Out = new Int16Array(safeSamples);
-      for (let i = 0; i < safeSamples; i++) {
-        const v = Math.max(-1, Math.min(1, accum[i]));
-        pcm16Out[i] = v < 0 ? Math.round(v * 32768) : Math.round(v * 32767);
-      }
-      const wavOut = encodePcm16Wav(new Uint8Array(pcm16Out.buffer));
-      const chunkOffsets: AudioTimelineRegion[] = [
-        {
-          chunkIndex: 0,
-          originalStartSec: 0,
-          playbackStartSec: 0,
-          durationSec: safeSamples / 16000,
-        },
-      ];
-
-      return {
-        blob: new Blob([wavOut.buffer as ArrayBuffer], { type: "audio/wav" }),
-        mimeType: "audio/wav",
-        extension: "wav",
-        totalDurationSec: safeSamples / 16000,
-        hasDualChannels,
-        activeTrack: "mix",
-        chunkOffsets,
-      };
-    }
-
-    const filteredWav = hasDualChannels
-      ? wavChunks.filter((c) => inferAudioChunkChannel(c) === (requestedTrack === "me" ? "me" : "others"))
-      : wavChunks;
-    const activeWav = filteredWav.length > 0 ? filteredWav : wavChunks;
-
-    let totalPcmBytes = 0;
-    const pcmSlices: Uint8Array[] = [];
-    const chunkOffsets: StitchedMeetingAudio["chunkOffsets"] = [];
-
-    for (const c of activeWav) {
-      const pcm16k = decodePcm16To16kSamples(c.audioBytes);
-      const pcm = new Uint8Array(pcm16k.buffer, pcm16k.byteOffset, pcm16k.byteLength);
-      chunkOffsets.push({
-        chunkIndex: c.chunkIndex,
-        originalStartSec: c.startOffsetSec,
-        playbackStartSec: totalPcmBytes / 32000,
-        durationSec: pcm.byteLength / 32000,
-      });
-      pcmSlices.push(pcm);
-      totalPcmBytes += pcm.byteLength;
-    }
-
-    const combinedPcm = new Uint8Array(totalPcmBytes);
-    let cursor = 0;
-    for (const slice of pcmSlices) {
-      combinedPcm.set(slice, cursor);
-      cursor += slice.byteLength;
-    }
-    const wavOut = encodePcm16Wav(combinedPcm);
-
-    return {
-      blob: new Blob([wavOut.buffer as ArrayBuffer], { type: "audio/wav" }),
-      mimeType: "audio/wav",
-      extension: "wav",
-      totalDurationSec: totalPcmBytes / 32000,
-      hasDualChannels,
-      activeTrack: requestedTrack,
-      chunkOffsets,
-    };
-  }
-
-  // Container formats (AAC/M4A from desktop, WebM/Opus from browser): NEVER concatenate mic + sys back-to-back!
-  const effectiveTrack: AudioPlaybackTrack = hasDualChannels
-    ? requestedTrack === "me"
-      ? "me"
-      : "others"
-    : hasMe
-      ? "me"
-      : "others";
-  const selectedChunks = hasDualChannels
-    ? chunks.filter((c) => inferAudioChunkChannel(c) === effectiveTrack)
-    : chunks;
-  const activeChunks = selectedChunks.length > 0 ? selectedChunks : chunks;
-
-  const firstMime = activeChunks[0].mimeType || "audio/mp4";
-  const segmentBlobs = activeChunks.map((c) => {
-    const copy = new Uint8Array(c.audioBytes.byteLength);
-    copy.set(c.audioBytes);
-    return new Blob([copy], { type: c.mimeType || firstMime });
-  });
-  let totalDur = 0;
-  const chunkOffsets = activeChunks.map((c) => {
-    const dur = Math.max(1, c.endOffsetSec - c.startOffsetSec);
+/** Plays the stored files one after another when this browser cannot decode them for mixing. */
+function buildContainerPlayback(
+  items: StoredMeetingAudioChunk[],
+  hasDualChannels: boolean,
+  requestedTrack: AudioPlaybackTrack
+): StitchedMeetingAudio {
+  const track: AudioPlaybackTrack = hasDualChannels && requestedTrack === "mix" ? "others" : requestedTrack;
+  const active = hasDualChannels ? items.filter((c) => inferAudioChunkChannel(c) === track) : items;
+  const segmentBlobs = active.map(
+    (c) => new Blob([c.audioBytes as Uint8Array<ArrayBuffer>], { type: c.mimeType })
+  );
+  let total = 0;
+  const chunkOffsets = active.map((c) => {
+    const durationSec = Math.max(1, c.endOffsetSec - c.startOffsetSec);
     const entry = {
       chunkIndex: c.chunkIndex,
       originalStartSec: c.startOffsetSec,
-      playbackStartSec: totalDur,
-      durationSec: dur,
+      playbackStartSec: total,
+      durationSec,
     };
-    totalDur += dur;
+    total += durationSec;
     return entry;
   });
   return {
     blob: segmentBlobs[0],
     segmentBlobs,
-    mimeType: firstMime,
-    extension: firstMime.includes("mp4") || firstMime.includes("m4a") ? "m4a" : "webm",
-    totalDurationSec: totalDur,
+    mimeType: active[0].mimeType,
+    extension: audioFileExtension(active[0].mimeType),
+    totalDurationSec: total,
     hasDualChannels,
-    activeTrack: effectiveTrack,
+    activeTrack: track,
     chunkOffsets,
   };
+}
+
+export function audioFileExtension(mimeType: string): string {
+  const m = mimeType.toLowerCase();
+  if (m.includes("mp4") || m.includes("m4a")) return "m4a";
+  if (m.includes("ogg")) return "ogg";
+  if (m.includes("mpeg")) return "mp3";
+  if (m.includes("wav")) return "wav";
+  return "webm";
+}
+
+/** Zips the original compact chunks, named so they sort in meeting order. */
+export function buildMeetingChunksZip(
+  chunks: StoredMeetingAudioChunk[],
+  sessionStartedAt: number
+): Blob {
+  const stamp = (sec: number) => {
+    const t = Math.max(0, Math.floor(sec));
+    return [Math.floor(t / 3600), Math.floor(t / 60) % 60, t % 60]
+      .map((n) => String(n).padStart(2, "0"))
+      .join("-");
+  };
+  const who = { me: "me", others: "call", mixed: "room" } as const;
+  const ordered = [...chunks].sort(
+    (a, b) => a.startOffsetSec - b.startOffsetSec || a.chunkIndex - b.chunkIndex
+  );
+  return buildZip(
+    ordered.map((c, i) => ({
+      name: `${String(i + 1).padStart(4, "0")}_${stamp(c.startOffsetSec)}_${who[inferAudioChunkChannel(c)]}.${audioFileExtension(c.mimeType)}`,
+      bytes: c.audioBytes,
+      modifiedAt: sessionStartedAt + c.startOffsetSec * 1000,
+    }))
+  );
 }

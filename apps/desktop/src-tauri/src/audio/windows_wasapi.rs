@@ -168,7 +168,9 @@ where
                     if let Ok(mut em) = emitter.lock() {
                         em.push_f32(&samples_16k);
                     }
-                    return;
+                    if super::live_replaces_recording() {
+                        return;
+                    }
                 }
 
                 for emitted in vad.push_samples(&samples_16k) {
@@ -277,7 +279,11 @@ where
         if let Ok(mut em) = emitter.lock() {
             em.flush();
         }
-    } else if let Ok(mut guard) = state.lock() {
+    }
+    if live_emitter.is_some() && super::live_replaces_recording() {
+        return Ok(());
+    }
+    if let Ok(mut guard) = state.lock() {
         let (_resampler, vad, chunk_idx) = &mut *guard;
         if let Some(emitted) = vad.flush() {
             let now_ms = chrono::Utc::now().timestamp_millis();

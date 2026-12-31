@@ -1,38 +1,31 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import {
-  BarChart3,
-  BookA,
   Check,
-  ChevronDown,
-  ChevronRight,
   Copy,
   Download,
-  FileText,
   Heart,
   Home,
+  Loader2,
   MessageSquareText,
   MoreHorizontal,
   NotebookPen,
-  Palette,
+  Pause,
   Pencil,
-  RefreshCw,
-  Scissors,
+  Play,
   Search,
   Settings,
+  Square,
   Trash2,
-  Wand2,
   X,
-  Zap,
 } from "lucide-react";
 import {
-  formatDailyMarkdown,
   formatSessionMarkdown,
-  type RecordingMode,
   type RecordingSession,
   type TranscriptSegment,
 } from "@voicelog/core";
-import type { OptionalToolId } from "../adapters/uiPrefsStore";
-import { HoldToConfirmButton, SlidingTabIndicator } from "./CraftMotion";
+import { HoldToConfirmButton } from "./CraftMotion";
+import type { AppUpdate } from "../adapters/useAppUpdate";
+import { WaveformCanvas } from "./WaveformCanvas";
 
 export type ActiveNavTab =
   | "home"
@@ -52,7 +45,6 @@ interface SidebarRailProps {
   openMobile: boolean;
   onCloseMobile: () => void;
   isDesktop: boolean;
-  isMobileNative: boolean;
   activeTab: ActiveNavTab;
   onSelectTab: (tab: ActiveNavTab) => void;
   sessions: RecordingSession[];
@@ -64,23 +56,28 @@ interface SidebarRailProps {
   onCopySessionTranscript?: (session: RecordingSession, sessionSegments: TranscriptSegment[]) => void;
   searchQuery: string;
   onSearchChange: (q: string) => void;
-  modeFilter: "all" | RecordingMode;
-  onModeFilterChange: (m: "all" | RecordingMode) => void;
+  isRecording: boolean;
+  isPaused: boolean;
+  isStarting: boolean;
+  elapsedSec: number;
+  onStartStop: () => void;
+  onPauseResume: () => void;
   isOnline: boolean;
+  /** Audio parts not turned into text yet. */
   pendingChunks: number;
-  isSyncingQueue: boolean;
+  /** Audio parts not in the cloud yet. */
+  audioUploadsPending: number;
   cloudConnected: boolean;
-  firebaseConfigured?: boolean;
-  hasApiKeys: boolean;
-  dictionaryCount: number;
-  snippetCount: number;
-  scratchpadCount: number;
-  pinnedTools: OptionalToolId[];
-  toolsExpanded: boolean;
-  onToggleToolsExpanded: () => void;
-  onOpenCommandPalette: () => void;
-  onFlushQueue: () => void;
+  /** Something could not be synced. Details are on the Account page. */
+  syncProblem: boolean;
+  update: AppUpdate;
   onOpenSettings: (tab?: "providers" | "firebase" | "desktop") => void;
+}
+
+function clockLabel(sec: number): string {
+  const h = Math.floor(sec / 3600);
+  const mmss = `${String(Math.floor(sec / 60) % 60).padStart(2, "0")}:${String(sec % 60).padStart(2, "0")}`;
+  return h > 0 ? `${h}:${mmss}` : mmss;
 }
 
 function dayKey(epochMs: number): string {
@@ -91,12 +88,10 @@ function dayKey(epochMs: number): string {
 function formatDayHeading(isoDay: string): string {
   const today = dayKey(Date.now());
   const yesterday = dayKey(Date.now() - 86_400_000);
-  if (isoDay === today) return "TODAY";
-  if (isoDay === yesterday) return "YESTERDAY";
+  if (isoDay === today) return "Today";
+  if (isoDay === yesterday) return "Yesterday";
   const [y, m, d] = isoDay.split("-").map(Number);
-  return new Date(y, m - 1, d)
-    .toLocaleDateString("en-US", { month: "short", day: "numeric" })
-    .toUpperCase();
+  return new Date(y, m - 1, d).toLocaleDateString([], { month: "long", day: "numeric" });
 }
 
 function downloadMarkdown(filename: string, content: string): void {
@@ -120,7 +115,6 @@ export const SidebarRail = memo(function SidebarRail({
   openMobile,
   onCloseMobile,
   isDesktop,
-  isMobileNative,
   activeTab,
   onSelectTab,
   sessions,
@@ -132,27 +126,20 @@ export const SidebarRail = memo(function SidebarRail({
   onCopySessionTranscript,
   searchQuery,
   onSearchChange,
-  modeFilter,
-  onModeFilterChange,
+  isRecording,
+  isPaused,
+  isStarting,
+  elapsedSec,
+  onStartStop,
+  onPauseResume,
   isOnline,
   pendingChunks,
-  isSyncingQueue,
+  audioUploadsPending,
   cloudConnected,
-  firebaseConfigured = false,
-  hasApiKeys,
-  dictionaryCount,
-  snippetCount,
-  scratchpadCount,
-  pinnedTools,
-  toolsExpanded,
-  onToggleToolsExpanded,
-  onOpenCommandPalette,
-  onFlushQueue,
+  syncProblem,
+  update,
   onOpenSettings,
 }: SidebarRailProps) {
-  const searchRef = useRef<HTMLInputElement | null>(null);
-  const filterStripRef = useRef<HTMLDivElement | null>(null);
-  const [searchFocused, setSearchFocused] = useState(false);
   const [menuState, setMenuState] = useState<ContextMenuState | null>(null);
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
@@ -211,7 +198,8 @@ export const SidebarRail = memo(function SidebarRail({
   const filteredSessions = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return sessions.filter((s) => {
-      if (modeFilter !== "all" && s.mode !== modeFilter) return false;
+      // Voice typing is not a meeting. It has its own page.
+      if (s.mode === "dictation") return false;
       if (!q) return true;
       if (s.title.toLowerCase().includes(q)) return true;
       if (s.tags.some((t) => t.toLowerCase().includes(q))) return true;
@@ -220,7 +208,7 @@ export const SidebarRail = memo(function SidebarRail({
         seg.text.toLowerCase().includes(q)
       );
     });
-  }, [sessions, modeFilter, searchQuery, segmentsBySession]);
+  }, [sessions, searchQuery, segmentsBySession]);
 
   const groupedByDay = useMemo(() => {
     const groups = new Map<string, RecordingSession[]>();
@@ -233,343 +221,129 @@ export const SidebarRail = memo(function SidebarRail({
     return Array.from(groups.entries()).sort((a, b) => b[0].localeCompare(a[0]));
   }, [filteredSessions]);
 
-  const isMac =
-    typeof navigator !== "undefined" &&
-    /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent);
-  const modKey = isMac ? "⌘" : "Ctrl+";
+  const sessionOpen = isRecording || isPaused;
+  const status = !isOnline
+    ? "Offline. Everything is saved here."
+    : pendingChunks > 0 && !isRecording
+      ? `Writing text (${pendingChunks} left)`
+      : cloudConnected && syncProblem
+        ? "Sync problem. Tap for details."
+        : cloudConnected
+        ? audioUploadsPending > 0
+          ? `Uploading audio (${audioUploadsPending} left)`
+          : "Synced"
+        : "Saved on this device";
 
-  const dictationCount = useMemo(() => {
-    const ids = new Set(sessions.filter((s) => s.mode === "dictation").map((s) => s.id));
-    return segments.filter((s) => ids.has(s.sessionId)).length;
-  }, [sessions, segments]);
+  const nav = [
+    { id: "home" as const, label: "Home", icon: Home },
+    { id: "scratchpad" as const, label: "Notes", icon: NotebookPen },
+    { id: "qa" as const, label: "Ask", icon: MessageSquareText },
+  ];
 
   const railContent = (
-    <aside className="relative z-20 flex h-full w-[276px] shrink-0 flex-col border-r border-[var(--hairline)] bg-[var(--bg-rail)]">
-      {/* Top Masthead */}
-      <div className="flex h-[52px] items-center justify-between border-b border-[var(--hairline)] px-4">
-        <div className="flex items-center gap-2">
-          <img src="/fennec-logo.png" alt="Fennec" className="h-5 w-5 object-contain" />
-          <span className="font-mono-tech text-[12.5px] font-medium tracking-[0.04em] text-[var(--ink-primary)]">
-            Fennec
-          </span>
-          <span className="font-mono-tech text-[9.5px] text-[var(--ink-muted)]">
-            {isDesktop ? "DESKTOP" : isMobileNative ? "PHONE" : "WEB"}
-          </span>
-        </div>
-
-        <div className="flex items-center gap-1">
-          <button
-            type="button"
-            onClick={() => onOpenSettings("providers")}
-            className="flex items-center gap-1.5 rounded-md px-2 py-1 text-[11.5px] text-[var(--ink-secondary)] transition hover:bg-white/[0.05] hover:text-[var(--ink-primary)]"
-            title={`Settings & Sync (${modKey},)`}
-          >
-            <Settings className="h-3.5 w-3.5" />
-            <span>Settings</span>
-            {isDesktop && (
-              <span className="font-mono-tech text-[9.5px] text-[var(--ink-muted)]">{modKey},</span>
-            )}
-          </button>
-          <button
-            type="button"
-            onClick={onCloseMobile}
-            className="flex h-7 w-7 items-center justify-center rounded-md text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] md:hidden"
-            aria-label="Close sidebar"
-          >
-            <X className="h-4 w-4" />
-          </button>
-        </div>
+    <aside className="relative z-20 flex h-full w-[260px] shrink-0 flex-col bg-[var(--bg-rail)] px-3 pt-4 pb-3">
+      <div className="mb-4 flex items-center justify-between px-2 md:hidden">
+        <span className="text-[15px] font-semibold text-[var(--ink-primary)]">Fennec</span>
+        <button type="button" onClick={onCloseMobile} aria-label="Close menu" className="p-1 text-[var(--ink-secondary)]">
+          <X className="h-5 w-5" />
+        </button>
       </div>
 
-      {/* Primary Calm Navigation */}
-      <nav className="space-y-0.5 border-b border-[var(--hairline)] px-2 py-2">
-        {(() => {
-          const coreItems = [
-            { id: "home" as const, label: "Home", icon: Home, count: null, hint: "Start a recording" },
-            {
-              id: "timeline" as const,
-              label: "Meetings",
-              icon: FileText,
-              count: sessions.filter((s) => s.mode !== "dictation").length,
-              hint: "Read transcripts, summaries & play audio",
-            },
-            {
-              id: "qa" as const,
-              label: "Ask Notes",
-              icon: MessageSquareText,
-              count: null,
-              hint: "Ask questions across all your meetings",
-            },
-            {
-              id: "insights" as const,
-              label: "Activity",
-              icon: BarChart3,
-              count: null,
-              hint: "Free daily usage & stats",
-            },
-          ];
-
-          const allTools: Array<{
-            id: OptionalToolId;
-            label: string;
-            icon: typeof BookA;
-            count: number | null;
-            hint: string;
-          }> = [
-            {
-              id: "dictionary",
-              label: "Custom Words",
-              icon: BookA,
-              count: dictionaryCount,
-              hint: "Teach Fennec names & spellings",
-            },
-            {
-              id: "snippets",
-              label: "Shortcuts",
-              icon: Scissors,
-              count: snippetCount,
-              hint: "Short voice phrases that expand automatically",
-            },
-            {
-              id: "style",
-              label: "Writing Tone",
-              icon: Palette,
-              count: null,
-              hint: "Casual vs formal tone per app",
-            },
-            {
-              id: "transform",
-              label: "Rewrite Text",
-              icon: Wand2,
-              count: null,
-              hint: "Turn notes into emails, bullets, or tasks",
-            },
-            {
-              id: "scratchpad",
-              label: "Quick Notes",
-              icon: NotebookPen,
-              count: scratchpadCount,
-              hint: "Simple personal scratchpad",
-            },
-            {
-              id: "dictations",
-              label: "Voice Typing",
-              icon: Zap,
-              count: dictationCount,
-              hint: "History of quick voice typing",
-            },
-          ];
-
-          const pinned = allTools.filter((t) => pinnedTools.includes(t.id));
-          const unpinned = allTools.filter((t) => !pinnedTools.includes(t.id));
-
-          const renderNavBtn = (item: {
-            id: ActiveNavTab;
-            label: string;
-            icon: typeof Home;
-            count: number | null;
-            hint: string;
-          }) => {
-            const active = activeTab === item.id;
-            const Icon = item.icon;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                title={item.hint}
-                onClick={() => {
-                  onSelectTab(item.id);
-                  onCloseMobile();
-                }}
-                className={`flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-[13px] transition ${
-                  active
-                    ? "bg-white/[0.08] font-medium text-[var(--ink-primary)]"
-                    : "text-[var(--ink-secondary)] hover:bg-white/[0.03] hover:text-[var(--ink-primary)]"
-                }`}
-              >
-                <span className="flex items-center gap-2.5">
-                  <Icon className="h-3.5 w-3.5 opacity-80" />
-                  <span>{item.label}</span>
-                </span>
-                {item.count !== null && item.count > 0 && (
-                  <span className="font-mono-tech text-[10px] text-[var(--ink-muted)]">
-                    {item.count}
-                  </span>
-                )}
-              </button>
-            );
-          };
-
-          return (
-            <>
-              {coreItems.map(renderNavBtn)}
-              {pinned.map(renderNavBtn)}
-
-              {unpinned.length > 0 && (
-                <div className="pt-1">
-                  <button
-                    type="button"
-                    onClick={onToggleToolsExpanded}
-                    className="flex w-full items-center justify-between rounded-md px-2.5 py-1 font-mono-tech text-[10px] tracking-[0.1em] text-[var(--ink-muted)] hover:text-[var(--ink-secondary)]"
-                  >
-                    <span className="flex items-center gap-1.5">
-                      {toolsExpanded ? (
-                        <ChevronDown className="h-3 w-3" />
-                      ) : (
-                        <ChevronRight className="h-3 w-3" />
-                      )}
-                      EXTRA TOOLS
-                    </span>
-                    <span>{unpinned.length}</span>
-                  </button>
-                  {toolsExpanded && (
-                    <div className="animate-disclosure-in mt-0.5 space-y-0.5 pl-1">
-                      {unpinned.map(renderNavBtn)}
-                    </div>
-                  )}
-                </div>
-              )}
-            </>
-          );
-        })()}
-      </nav>
-
-      {/* Search Expand + Sliding Pill Filter Tabs */}
-      <div className="border-b border-[var(--hairline)] px-3 py-2.5">
-        <div
-          className={`relative flex items-center rounded-lg border transition-all duration-200 ${
-            searchFocused || searchQuery
-              ? "border-[var(--accent-brass)]/55 bg-white/[0.06] px-2.5 py-1 shadow-[0_0_0_2px_rgba(201,164,97,0.12)]"
-              : "border-transparent bg-white/[0.025] px-2 py-0.5 hover:bg-white/[0.045]"
-          }`}
-          style={{ transitionTimingFunction: "cubic-bezier(0.22, 1.24, 0.36, 1)" }}
+      {sessionOpen ? (
+        <div className="rounded-2xl bg-white/[0.05] p-3">
+          <button
+            type="button"
+            onClick={() => onSelectTab("timeline")}
+            className="flex w-full items-center gap-2.5 px-1 text-left"
+            title="Open this meeting"
+          >
+            <span className={`h-2.5 w-2.5 rounded-full ${isRecording ? "animate-rec-led bg-[var(--accent-record)]" : "bg-[var(--ink-muted)]"}`} />
+            <span className="flex-1 text-[14px] font-medium text-[var(--ink-primary)]">{isRecording ? "Recording" : "Paused"}</span>
+            <span className="text-[14px] text-[var(--ink-secondary)] tabular-nums">{clockLabel(elapsedSec)}</span>
+          </button>
+          <div className="my-2.5 flex justify-center">
+            <WaveformCanvas active={isRecording} dualChannel={isDesktop} width={204} height={26} />
+          </div>
+          <div className="flex gap-2">
+            <button type="button" onClick={onPauseResume} className="flex h-9 flex-1 items-center justify-center gap-1.5 rounded-full bg-white/[0.08] text-[13px] font-medium text-[var(--ink-primary)] hover:bg-white/[0.13]">
+              {isPaused ? <Play className="h-3.5 w-3.5 fill-current" /> : <Pause className="h-3.5 w-3.5 fill-current" />}
+              {isPaused ? "Resume" : "Pause"}
+            </button>
+            <button type="button" onClick={onStartStop} className="flex h-9 flex-1 items-center justify-center gap-1.5 rounded-full bg-[var(--accent-record)] text-[13px] font-semibold text-white hover:brightness-110">
+              <Square className="h-3 w-3 fill-current" />
+              Stop
+            </button>
+          </div>
+        </div>
+      ) : (
+        <button
+          type="button"
+          onClick={onStartStop}
+          disabled={isStarting}
+          className="flex h-11 items-center justify-center gap-2.5 rounded-full bg-white/[0.08] text-[14px] font-semibold text-[var(--ink-primary)] transition hover:bg-white/[0.13] disabled:opacity-60"
         >
-          <Search
-            className={`pointer-events-none h-3.5 w-3.5 shrink-0 transition-colors ${
-              searchFocused ? "text-[var(--accent-brass)]" : "text-[var(--ink-muted)]"
+          {isStarting ? <Loader2 className="h-4 w-4 animate-spin" /> : <span className="h-2.5 w-2.5 rounded-full bg-[var(--accent-record)]" />}
+          {isStarting ? "Starting…" : "Record"}
+        </button>
+      )}
+
+      <nav className="mt-4 space-y-0.5">
+        {nav.map(({ id, label, icon: Icon }) => (
+          <button
+            key={id}
+            type="button"
+            onClick={() => {
+              onSelectTab(id);
+              onCloseMobile();
+            }}
+            className={`flex h-9 w-full items-center gap-3 rounded-lg px-3 text-[14px] transition ${
+              activeTab === id
+                ? "bg-white/[0.07] font-medium text-[var(--ink-primary)]"
+                : "text-[var(--ink-secondary)] hover:bg-white/[0.04] hover:text-[var(--ink-primary)]"
             }`}
-          />
+          >
+            <Icon className="h-4 w-4" />
+            {label}
+          </button>
+        ))}
+        <label className="flex h-9 items-center gap-3 rounded-lg px-3 text-[var(--ink-secondary)] focus-within:bg-white/[0.05]">
+          <Search className="h-4 w-4 shrink-0" />
           <input
-            ref={searchRef}
             type="text"
             value={searchQuery}
-            onFocus={() => setSearchFocused(true)}
-            onBlur={() => setSearchFocused(false)}
             onChange={(e) => {
               onSearchChange(e.target.value);
               if (activeTab !== "timeline") onSelectTab("timeline");
             }}
-            placeholder="Search meetings…"
-            className="w-full bg-transparent py-1 pr-2 pl-2 text-[12.5px] text-[var(--ink-primary)] placeholder-[var(--ink-muted)] outline-none"
+            placeholder="Search"
+            aria-label="Search meetings"
+            className="min-w-0 flex-1 bg-transparent text-[14px] text-[var(--ink-primary)] placeholder-[var(--ink-secondary)] outline-none"
           />
-          {searchQuery ? (
-            <button
-              type="button"
-              onClick={() => onSearchChange("")}
-              className="btn-tactile rounded p-0.5 text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
-              aria-label="Clear search"
-            >
-              <X className="h-3 w-3" />
-            </button>
-          ) : (
-            <button
-              type="button"
-              onClick={onOpenCommandPalette}
-              className="shrink-0 rounded border border-[var(--hairline-strong)] px-1.5 py-0.5 font-mono-tech text-[9.5px] text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
-              title={`Quick jump (${modKey}K)`}
-            >
-              {modKey}K
+          {searchQuery && (
+            <button type="button" onClick={() => onSearchChange("")} aria-label="Clear search" className="text-[var(--ink-muted)] hover:text-[var(--ink-primary)]">
+              <X className="h-3.5 w-3.5" />
             </button>
           )}
-        </div>
-
-        <div
-          ref={filterStripRef}
-          className="relative mt-2.5 flex items-center gap-0.5 rounded-full border border-[var(--hairline)] bg-black/25 p-0.5"
-        >
-          <SlidingTabIndicator
-            containerRef={filterStripRef}
-            activeSelector='[data-active="true"]'
-            depKey={modeFilter}
-            variant="pill"
-          />
-          {(
-            [
-              { id: "all", label: "All" },
-              { id: "meeting", label: "Meetings" },
-              { id: "lifelog", label: "Daily" },
-              { id: "dictation", label: "Voice" },
-            ] as const
-          ).map((f) => {
-            const selected = modeFilter === f.id;
-            return (
-              <button
-                key={f.id}
-                type="button"
-                data-active={selected ? "true" : "false"}
-                onClick={() => {
-                  onModeFilterChange(f.id);
-                  if (activeTab !== "timeline") onSelectTab("timeline");
-                }}
-                className={`relative z-10 flex-1 rounded-full py-1 text-center text-[10.5px] transition-colors ${
-                  selected
-                    ? "font-medium text-[var(--ink-primary)]"
-                    : "text-[var(--ink-muted)] hover:text-[var(--ink-secondary)]"
-                }`}
-              >
-                {f.label}
-              </button>
-            );
-          })}
-        </div>
-      </div>
+        </label>
+      </nav>
 
       {/* Chronological Session Index with ChatGPT-Style Right-Click + ⋯ Menu */}
-      <div className="flex-1 overflow-y-auto px-2 py-3">
+      <div className="mt-3 min-h-0 flex-1 overflow-y-auto">
         {groupedByDay.length === 0 ? (
           <div className="px-3 py-8 text-[12px] leading-relaxed text-[var(--ink-muted)]">
             {searchQuery
-              ? "No meetings match that search."
-              : "Your recorded meetings will show up here. Right-click or tap ⋯ on any meeting to rename or delete it."}
+              ? "Nothing found."
+              : "Your meetings will appear here."}
           </div>
         ) : (
           <div className="space-y-5">
             {groupedByDay.map(([dateStr, daySessions]) => (
               <div key={dateStr}>
-                <div className="group/day mb-1 flex items-center justify-between px-2.5">
-                  <span className="font-mono-tech text-[10px] tracking-[0.12em] text-[var(--ink-muted)]">
-                    {formatDayHeading(dateStr)}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      downloadMarkdown(
-                        `fennec-${dateStr}.md`,
-                        formatDailyMarkdown(
-                          dateStr,
-                          daySessions.map((session) => ({
-                            session,
-                            segments: segmentsBySession.get(session.id) ?? [],
-                          }))
-                        )
-                      )
-                    }
-                    className="flex items-center gap-1 text-[10px] text-[var(--ink-muted)] opacity-0 transition group-hover/day:opacity-100 hover:text-[var(--ink-primary)]"
-                    title={`Download all notes from ${dateStr}`}
-                  >
-                    <Download className="h-2.5 w-2.5" />
-                    Save day
-                  </button>
-                </div>
+                <div className="mb-1 px-3 text-[12px] text-[var(--ink-muted)]">{formatDayHeading(dateStr)}</div>
 
                 <div className="space-y-0.5">
                   {daySessions.map((sess) => {
                     const isSelected = activeTab === "timeline" && selectedSessionId === sess.id;
-                    const segCount = (segmentsBySession.get(sess.id) ?? []).length;
-                    const clock = new Date(sess.startedAt).toLocaleTimeString([], {
-                      hour: "2-digit",
-                      minute: "2-digit",
-                    });
                     const isRenaming = renamingId === sess.id;
 
                     return (
@@ -579,16 +353,12 @@ export const SidebarRail = memo(function SidebarRail({
                           e.preventDefault();
                           openSessionMenu(sess, e.clientX, e.clientY);
                         }}
-                        className={`group/row relative flex w-full items-start rounded-md transition ${
+                        className={`group/row relative flex w-full items-start rounded-lg transition ${
                           isSelected
                             ? "bg-white/[0.075] text-[var(--ink-primary)]"
                             : "text-[var(--ink-secondary)] hover:bg-white/[0.035] hover:text-[var(--ink-primary)]"
                         }`}
                       >
-                        {isSelected && (
-                          <span className="absolute top-2 bottom-2 left-0 w-[2px] rounded-full bg-[var(--accent-record)]" />
-                        )}
-
                         {isRenaming ? (
                           <form
                             onSubmit={(e) => {
@@ -629,41 +399,18 @@ export const SidebarRail = memo(function SidebarRail({
                                 onSelectTab("timeline");
                                 onCloseMobile();
                               }}
-                              className="flex min-w-0 flex-1 flex-col py-2 pr-1 pl-2.5 text-left"
+                              className="min-w-0 flex-1 py-2 pr-1 pl-3 text-left"
                             >
                               <div className="flex items-center gap-1.5">
                                 {sess.tags.includes("starred") && (
                                   <Heart className="h-3 w-3 shrink-0 fill-[#E04F33] text-[#E04F33]" />
                                 )}
-                                <span className="truncate text-[13px] font-medium leading-snug">
+                                <span className="truncate text-[13.5px] leading-snug">
                                   {sess.title}
                                 </span>
                                 {sess.status === "recording" && (
                                   <span className="animate-rec-led h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--accent-record)]" />
                                 )}
-                              </div>
-                              <div className="mt-1 flex items-center justify-between font-mono-tech text-[10px] text-[var(--ink-muted)]">
-                                <span>
-                                  {clock}
-                                  {sess.device
-                                    ? ` · ${
-                                        sess.device === "android"
-                                          ? "Phone"
-                                          : sess.device === "macos"
-                                            ? "Mac"
-                                            : sess.device === "windows"
-                                              ? "Windows"
-                                              : "Web"
-                                      }`
-                                    : ""}
-                                </span>
-                                <span>
-                                  {segCount > 0
-                                    ? `${segCount} ${segCount === 1 ? "line" : "lines"}`
-                                    : sess.status === "recording"
-                                      ? "Live"
-                                      : "Saving…"}
-                                </span>
                               </div>
                             </button>
 
@@ -696,79 +443,34 @@ export const SidebarRail = memo(function SidebarRail({
         )}
       </div>
 
-      {/* Bottom Human Status Strip */}
-      <div className="border-t border-[var(--hairline)] px-3.5 py-2.5">
-        {!hasApiKeys && (
-          <button
-            type="button"
-            onClick={() => onOpenSettings("providers")}
-            className="mb-2 flex w-full items-center justify-between rounded-md border border-[var(--accent-brass)]/35 bg-[var(--accent-brass-soft)] px-2.5 py-1.5 text-[11.5px] font-medium text-[var(--accent-brass)] transition hover:bg-[var(--accent-brass)]/20"
-          >
-            <span>Add a free API key to start</span>
-            <span>→</span>
-          </button>
-        )}
-
-        <div className="flex items-center justify-between text-[11px] text-[var(--ink-muted)]">
-          <button
-            type="button"
-            onClick={() => onOpenSettings("firebase")}
-            className="flex items-center gap-1.5 transition hover:text-[var(--ink-primary)]"
-            title={
-              !isOnline
-                ? "You are offline — recordings stay safely saved on this device"
-                : cloudConnected
-                  ? "Phone & laptop sync is active"
-                  : firebaseConfigured
-                    ? "Sign in with Google to sync between phone & laptop"
-                    : "Saved on this device only — tap to set up free sync"
-            }
-          >
-            <span
-              className={`h-1.5 w-1.5 rounded-full ${
-                !isOnline
-                  ? "bg-[var(--accent-record)]"
-                  : cloudConnected
-                    ? "bg-[#79B487]"
-                    : firebaseConfigured
-                      ? "bg-[var(--accent-brass)]"
-                      : "bg-[var(--ink-muted)]"
-              }`}
-            />
-            <span>
-              {!isOnline
-                ? "Offline (saved)"
-                : cloudConnected
-                  ? "Synced"
-                  : firebaseConfigured
-                    ? "Sign in to sync"
-                    : "This device only"}
-            </span>
-          </button>
-
-          <button
-            type="button"
-            onClick={onFlushQueue}
-            disabled={pendingChunks === 0 || isSyncingQueue}
-            className={`flex items-center gap-1 transition ${
-              pendingChunks > 0 || isSyncingQueue
-                ? "font-medium text-[var(--accent-brass)] hover:text-[var(--ink-primary)]"
-                : "text-[var(--ink-muted)]"
-            }`}
-            title="Audio parts waiting to be turned into text"
-          >
-            <RefreshCw className={`h-2.5 w-2.5 ${isSyncingQueue ? "animate-spin" : ""}`} />
-            <span>
-              {isSyncingQueue
-                ? pendingChunks > 0
-                  ? `Writing (${pendingChunks} left)`
-                  : "Writing…"
-                : pendingChunks > 0
-                  ? `${pendingChunks} to write`
-                  : "All caught up"}
-            </span>
-          </button>
-        </div>
+      {update.ready && !sessionOpen && (
+        <button
+          type="button"
+          disabled={update.installing}
+          onClick={() => void update.install()}
+          className="mt-2 flex h-10 items-center justify-center gap-2 rounded-full bg-[var(--accent-brass-soft)] text-[13.5px] font-medium text-[var(--accent-brass)] hover:brightness-125 disabled:opacity-60"
+        >
+          {update.installing && <Loader2 className="h-4 w-4 animate-spin" />}
+          {update.installing ? "Updating…" : "Update Fennec"}
+        </button>
+      )}
+      <div className="mt-2 flex items-center justify-between gap-2 border-t border-[var(--hairline)] px-2 pt-3">
+        <button
+          type="button"
+          onClick={() => onOpenSettings("firebase")}
+          className="min-w-0 truncate text-left text-[12.5px] text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+        >
+          {status}
+        </button>
+        <button
+          type="button"
+          onClick={() => onOpenSettings()}
+          aria-label="Settings"
+          title="Settings"
+          className="shrink-0 rounded-lg p-1.5 text-[var(--ink-secondary)] hover:bg-white/[0.06] hover:text-[var(--ink-primary)]"
+        >
+          <Settings className="h-4 w-4" />
+        </button>
       </div>
     </aside>
   );
@@ -856,7 +558,7 @@ export const SidebarRail = memo(function SidebarRail({
 
           <HoldToConfirmButton
             holdMs={650}
-            idleLabel="Hold to delete"
+            idleLabel="Delete"
             holdingLabel="Deleting…"
             icon={<Trash2 className="h-3.5 w-3.5" />}
             onConfirm={async () => {

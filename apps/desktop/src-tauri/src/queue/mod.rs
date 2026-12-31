@@ -26,6 +26,7 @@ pub struct QueuedChunkMeta {
 pub struct ChunkQueueDb {
     conn: Mutex<Connection>,
     audio_dir: PathBuf,
+    base_dir: PathBuf,
 }
 
 impl ChunkQueueDb {
@@ -69,6 +70,7 @@ impl ChunkQueueDb {
         Ok(Self {
             conn: Mutex::new(conn),
             audio_dir,
+            base_dir: base_dir.to_path_buf(),
         })
     }
 
@@ -89,7 +91,7 @@ impl ChunkQueueDb {
         // On macOS, transcode speech chunks to 24 kbps AAC (.m4a) using native `afconvert`.
         // Cuts upload payloads & local disk storage by ~10× (1.92 MB WAV -> ~180 KB M4A per minute)
         // for dramatically faster, more reliable live transcription over multi-hour meetings.
-        let (file_path, mime_type) = compress_chunk_if_supported(&wav_path);
+        let (file_path, mime_type) = compress_wav(&wav_path, &wav_path.with_extension("m4a"), "24000");
 
         let size_bytes = fs::metadata(&file_path)
             .map(|m| m.len())
@@ -219,6 +221,28 @@ impl ChunkQueueDb {
         Ok(())
     }
 
+    /// Marks a chunk complete and moves its compact audio into the meeting's permanent folder.
+    /// If the move fails the row stays queued, so the only copy is never dropped.
+    pub fn complete_chunk_keeping_audio(&self, chunk_id: &str) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|_| "Queue mutex poisoned".to_string())?;
+        let row: Option<(String, String)> = conn
+            .query_row(
+                "SELECT file_path, session_id FROM pending_chunks WHERE id = ?1",
+                params![chunk_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .ok();
+        if let Some((path, session_id)) = row {
+            let src = Path::new(&path);
+            if src.exists() {
+                crate::meeting_files::keep_chunk_file(&self.base_dir, &session_id, src)?;
+            }
+        }
+        conn.execute("DELETE FROM pending_chunks WHERE id = ?1", params![chunk_id])
+            .map_err(|e| format!("Failed to delete completed chunk row: {e}"))?;
+        Ok(())
+    }
+
     pub fn fail_chunk(&self, chunk_id: &str, err: &str) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|_| "Queue mutex poisoned".to_string())?;
         conn.execute(
@@ -233,33 +257,45 @@ impl ChunkQueueDb {
 }
 
 #[cfg(target_os = "macos")]
-fn compress_chunk_if_supported(wav_path: &Path) -> (PathBuf, &'static str) {
-    let m4a_path = wav_path.with_extension("m4a");
+pub fn compress_wav(wav_path: &Path, m4a_path: &Path, bitrate: &str) -> (PathBuf, &'static str) {
     let status = std::process::Command::new("/usr/bin/afconvert")
-        .args(["-f", "m4af", "-d", "aac", "-b", "24000"])
+        .args(["-f", "m4af", "-d", "aac", "-b", bitrate])
         .arg(wav_path)
-        .arg(&m4a_path)
+        .arg(m4a_path)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status();
 
     if let Ok(st) = status {
         if st.success() {
-            if let Ok(meta) = fs::metadata(&m4a_path) {
+            if let Ok(meta) = fs::metadata(m4a_path) {
                 if meta.len() > 256 {
                     let _ = fs::remove_file(wav_path);
-                    return (m4a_path, "audio/mp4");
+                    return (m4a_path.to_path_buf(), "audio/mp4");
                 }
             }
         }
     }
-    let _ = fs::remove_file(&m4a_path);
+    let _ = fs::remove_file(m4a_path);
     (wav_path.to_path_buf(), "audio/wav")
 }
 
 #[cfg(not(target_os = "macos"))]
-fn compress_chunk_if_supported(wav_path: &Path) -> (PathBuf, &'static str) {
+pub fn compress_wav(wav_path: &Path, _m4a_path: &Path, _bitrate: &str) -> (PathBuf, &'static str) {
     (wav_path.to_path_buf(), "audio/wav")
+}
+
+/// Like `compress_wav`, for audio in memory. `None` if this computer cannot compress it.
+pub fn compress_wav_bytes(work_dir: &Path, wav: &[u8]) -> Option<Vec<u8>> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    fs::create_dir_all(work_dir).ok()?;
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let src = work_dir.join(format!("pack-{}-{n}.wav", std::process::id()));
+    fs::write(&src, wav).ok()?;
+    let (out, mime) = compress_wav(&src, &src.with_extension("m4a"), "32000");
+    let packed = if mime == "audio/mp4" { fs::read(&out).ok() } else { None };
+    let _ = fs::remove_file(&out);
+    packed
 }
 
 pub fn write_wav_16k_mono(path: &Path, samples: &[f32]) -> Result<(), String> {
@@ -313,6 +349,18 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(target_os = "macos")]
+    fn compresses_audio_in_memory_and_leaves_no_files_behind() {
+        let dir = std::env::temp_dir().join(format!("fennec-pack-{}", std::process::id()));
+        let tone: Vec<f32> = (0..16_000 * 12).map(|i| (i as f32 * 0.08).sin() * 0.3).collect();
+        let wav = encode_wav_16k_mono_bytes(&tone).unwrap();
+        let packed = compress_wav_bytes(&dir, &wav).expect("compressed");
+        assert!(packed.len() * 5 < wav.len(), "{} vs {}", packed.len(), wav.len());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn offline_queue_persists_retains_on_fail_and_deletes_audio_on_complete() {
         let tmp = std::env::temp_dir().join(format!("voicelog_qtest_{}", uuid::Uuid::new_v4()));
         let db = ChunkQueueDb::open(&tmp).expect("open db");
@@ -353,6 +401,20 @@ mod tests {
         assert!(!audio_path.exists(), "raw audio file must be auto-deleted after transcription");
         assert!(db.list_pending().expect("list empty").is_empty());
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn completing_a_chunk_can_keep_its_audio_as_a_real_file() {
+        let tmp = std::env::temp_dir().join(format!("voicelog_keep_{}", uuid::Uuid::new_v4()));
+        let db = ChunkQueueDb::open(&tmp).expect("open db");
+        let samples: Vec<f32> = (0..16_000).map(|i| (i as f32 * 0.05).sin() * 0.3).collect();
+        db.enqueue_wav_chunk("c1", "s1", 0, "me", 1_700_000_000_000, 0.0, 1.0, &samples)
+            .expect("enqueue");
+        db.complete_chunk_keeping_audio("c1").expect("complete");
+        assert!(db.list_pending().expect("list").is_empty());
+        assert_eq!(fs::read_dir(tmp.join("meeting_audio/s1")).expect("dir").count(), 1);
+        assert_eq!(fs::read_dir(tmp.join("pending_audio")).expect("dir").count(), 0);
         let _ = fs::remove_dir_all(&tmp);
     }
 

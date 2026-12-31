@@ -103,15 +103,17 @@ export class WebContinuousRecorder {
 
       // Natural pause-snapping so Web gets snappy 3–10s speaker-differentiated turns!
       const elapsedChunkSec = (Date.now() - this.chunkStartMs) / 1000;
-      const minSnapSec = this.emittedInRun < 6 && this.targetDurationSec <= 20 ? 3.5 : Math.max(5, this.targetDurationSec - 5);
+      const minSnapSec = this.emittedInRun === 0 ? 3.5 : Math.max(5, this.targetDurationSec - 5);
       const pauseSnap =
         this.speechFramesInChunk >= 4 &&
         elapsedChunkSec >= minSnapSec &&
         this.consecutiveSilenceFrames >= 6; // 600ms natural pause
       const longSilenceFlush =
         this.speechFramesInChunk >= 3 &&
-        elapsedChunkSec >= 2.0 &&
-        this.consecutiveSilenceFrames >= 15; // 1.5s silence ends turn immediately
+        // Very short chunks hold too little of each voice to tell speakers apart and waste free
+        // requests, so wait for 10s of audio or 4s of silence.
+        ((elapsedChunkSec >= Math.min(10, this.targetDurationSec / 2) && this.consecutiveSilenceFrames >= 15) ||
+          this.consecutiveSilenceFrames >= 40);
       const hitHardCap = elapsedChunkSec >= this.targetDurationSec + 3;
 
       if (pauseSnap || longSilenceFlush || hitHardCap) {

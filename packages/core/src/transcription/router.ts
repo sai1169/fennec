@@ -1,3 +1,5 @@
+import { editDictation, firstGood } from "./dictationText.js";
+import { LiveDictation } from "./liveDictation.js";
 import type {
   AudioChunkPayload,
   LocalProviderKeys,
@@ -23,9 +25,10 @@ import { extractGeminiApiKeys, geminiKeyPool } from "./geminiKeyPool.js";
 import { polishDictationWithGroq, transcribeWithGroq } from "./groq.js";
 import { PipelinedDictationSession } from "./pipelinedDictation.js";
 import {
-  containsIndicScript,
-  ensureEnglishTranslation,
-  ensureRomanizedText,
+  ensureEnglishLines,
+  ensureRomanizedLines,
+  retimeWords,
+  type ScriptConversionConfig,
 } from "./transliterate.js";
 import {
   applyDictionaryAndSnippets,
@@ -110,41 +113,32 @@ export class TranscriptionRouter {
     return order;
   }
 
+  private scriptConfig(): ScriptConversionConfig {
+    const { keys, fetchImpl } = this.options;
+    return {
+      groqApiKey: keys.groqApiKey,
+      groqPolishModel: keys.groqPolishModel,
+      geminiApiKey: keys.geminiApiKey,
+      geminiModel: keys.geminiModel,
+      fetchImpl,
+    };
+  }
+
+  /** Applies the chosen script to several lines at once, using one request for all of them. */
+  async enforceScriptModeForLines(lines: string[]): Promise<string[]> {
+    const mode = this.options.preferences.scriptMode;
+    if (mode === "romanized") return ensureRomanizedLines(lines, this.scriptConfig());
+    if (mode === "translate_en") return ensureEnglishLines(lines, this.scriptConfig());
+    return lines;
+  }
+
   private async enforceRomanizedIfNeeded(text: string): Promise<string> {
-    if (
-      this.options.preferences.scriptMode !== "romanized" ||
-      !text.trim() ||
-      !containsIndicScript(text)
-    ) {
-      return text;
-    }
-    return ensureRomanizedText({
-      text,
-      groqApiKey: this.options.keys.groqApiKey,
-      groqPolishModel: this.options.keys.groqPolishModel,
-      geminiApiKey: this.options.keys.geminiApiKey,
-      geminiModel: this.options.keys.geminiModel,
-      fetchImpl: this.options.fetchImpl,
-    });
+    if (this.options.preferences.scriptMode !== "romanized") return text;
+    return (await ensureRomanizedLines([text], this.scriptConfig()))[0];
   }
 
   private async enforceScriptMode(text: string): Promise<string> {
-    const trimmed = text.trim();
-    if (!trimmed) return "";
-    if (this.options.preferences.scriptMode === "romanized") {
-      return this.enforceRomanizedIfNeeded(trimmed);
-    }
-    if (this.options.preferences.scriptMode === "translate_en" && containsIndicScript(trimmed)) {
-      return ensureEnglishTranslation({
-        text: trimmed,
-        groqApiKey: this.options.keys.groqApiKey,
-        groqPolishModel: this.options.keys.groqPolishModel,
-        geminiApiKey: this.options.keys.geminiApiKey,
-        geminiModel: this.options.keys.geminiModel,
-        fetchImpl: this.options.fetchImpl,
-      });
-    }
-    return trimmed;
+    return (await this.enforceScriptModeForLines([text.trim()]))[0];
   }
 
   /**
@@ -286,26 +280,12 @@ export class TranscriptionRouter {
                 fetchImpl,
               });
 
-          // Hard guard: enforce Romanized (0 Devanagari/Telugu leaks) or English translation in PARALLEL (1 round-trip!)
-          if (result.turns.length > 0) {
-            const needsPostProcess =
-              preferences.scriptMode === "romanized" ||
-              (preferences.scriptMode === "translate_en" && isGeminiTranscribeBatchModel(model));
-            if (needsPostProcess) {
-              await Promise.all(
-                result.turns.map(async (turn) => {
-                  if (containsIndicScript(turn.text)) {
-                    const converted = await this.enforceScriptMode(turn.text);
-                    if (converted && converted !== turn.text) {
-                      turn.text = converted;
-                      // Drop raw Indic word tokens so UI highlights the romanized/translated words cleanly
-                      turn.words = undefined;
-                    }
-                  }
-                })
-              );
-            }
-          }
+          const shaped = await this.enforceScriptModeForLines(result.turns.map((t) => t.text));
+          result.turns.forEach((turn, i) => {
+            if (shaped[i] === turn.text) return;
+            turn.words = retimeWords(turn.words, shaped[i]);
+            turn.text = shaped[i];
+          });
           return result;
         } catch (err) {
           const te =
@@ -424,6 +404,60 @@ export class TranscriptionRouter {
     );
   }
 
+  get scriptMode(): ScriptMode {
+    return this.options.preferences.scriptMode;
+  }
+
+  /** Transcribes a complete recording. Gemini goes first because it hears Telugu and mixed speech best. */
+  async transcribeWholeDictation(audioBytes: Uint8Array, mimeType: string): Promise<TranscriptionResult> {
+    const { keys } = this.options;
+    const payload: AudioChunkPayload = {
+      id: `dict-${Date.now()}`,
+      sessionId: "dictation",
+      chunkIndex: 0,
+      speaker: "me",
+      recordedAt: Date.now(),
+      startOffsetSec: 0,
+      endOffsetSec: 0,
+      mimeType,
+      audioBytes,
+    };
+    const hasGemini = extractGeminiApiKeys(keys.geminiApiKey).length > 0;
+    if (!hasGemini && !keys.groqApiKey.trim()) {
+      throw new ProviderUnavailableError("router", "Add a free Gemini key in Settings to dictate.", false);
+    }
+    const viaGroq = () => this.runProvider("groq", payload, true);
+    if (!hasGemini) return viaGroq();
+    const viaGemini = () => this.runProvider("gemini", payload, true);
+    if (!keys.groqApiKey.trim()) return viaGemini();
+
+    // Both listen at once. Gemini is preferred, but when it is slow Groq's answer is used, unless it
+    // is in a script Groq is known to get wrong.
+    const groq = viaGroq();
+    groq.catch(() => {});
+    return firstGood(
+      [
+        viaGemini,
+        async () => {
+          const res = await groq;
+          if (/[\u0980-\u0DFF\u0600-\u06FF]/.test(res.text)) throw new Error("Groq is unreliable for this language.");
+          return res;
+        },
+      ],
+      2_500
+    );
+  }
+
+  /** Starts a dictation that is transcribed while it is being spoken. */
+  startLiveDictation(onPreview?: (text: string) => void): LiveDictation {
+    return new LiveDictation({
+      router: this,
+      geminiApiKey: this.options.keys.geminiApiKey,
+      vocabulary: this.getCombinedVocabulary(),
+      onPreview,
+    });
+  }
+
   private getCombinedVocabulary(): string[] {
     const base = this.options.preferences.customVocabulary ?? [];
     const dictWords = (this.options.preferences.dictionaryEntries ?? [])
@@ -464,6 +498,21 @@ export class TranscriptionRouter {
     }
 
     const style = resolveStyleInstruction(opts.activeApp, preferences.styleProfiles);
+
+    if (preferences.scriptMode === "romanized") {
+      const edited = await editDictation({
+        raw,
+        groqApiKey: keys.groqApiKey,
+        groqModel: keys.groqPolishModel,
+        geminiApiKey: this.isCoolingDown("gemini") ? "" : keys.geminiApiKey,
+        geminiModel: keys.geminiModel,
+        vocabulary: vocab,
+        activeApp: opts.activeApp,
+        styleInstruction: style.instruction,
+        fetchImpl,
+      });
+      return { text: applyPersonal(edited.text), latencyMs: edited.latencyMs, polishProvider: edited.provider };
+    }
 
     const tryGroqPolish = async () => {
       if (!keys.groqApiKey.trim()) return null;

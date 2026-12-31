@@ -99,9 +99,11 @@
   font-optical-sizing: auto;
 }
 
+/* Numbers line up, but labels read like the rest of the app instead of like a control panel */
 .font-mono-tech {
-  font-family: var(--font-mono);
+  font-family: var(--font-sans);
   font-variant-numeric: tabular-nums;
+  letter-spacing: normal !important;
 }
 
 /* Removed full-screen SVG feTurbulence .analog-grain (major macOS WKWebView GPU bottleneck);

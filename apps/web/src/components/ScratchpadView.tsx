@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { Check, Copy, Loader2, Mic, Plus, Sparkles, Trash2 } from "lucide-react";
 import {
   transformTextWithAI,
@@ -13,7 +13,10 @@ interface ScratchpadViewProps {
   isDesktop: boolean;
   isDictating: boolean;
   onChangeNotes: (next: ScratchpadNote[]) => void;
-  onToggleDictation: () => void;
+  /** Name of the key that starts voice typing. */
+  voiceKey: string;
+  /** Starts or stops talking. What was said goes to `insert`. */
+  onToggleDictation: (insert: (text: string) => void) => void;
 }
 
 export function ScratchpadView({
@@ -22,6 +25,7 @@ export function ScratchpadView({
   isDesktop,
   isDictating,
   onChangeNotes,
+  voiceKey,
   onToggleDictation,
 }: ScratchpadViewProps) {
   const [selectedId, setSelectedId] = useState<string | null>(notes[0]?.id ?? null);
@@ -48,6 +52,20 @@ export function ScratchpadView({
     onChangeNotes(
       notes.map((n) =>
         n.id === activeNote.id ? { ...n, ...patch, updatedAt: Date.now() } : n
+      )
+    );
+  };
+
+  // Talking takes a while, so add to the note as it is by then, not as it was at the start
+  const latestRef = useRef({ notes, onChangeNotes });
+  latestRef.current = { notes, onChangeNotes };
+  const talkInto = (id: string) => (text: string) => {
+    const { notes: current, onChangeNotes: save } = latestRef.current;
+    save(
+      current.map((n) =>
+        n.id === id
+          ? { ...n, content: n.content.trim() ? `${n.content.trimEnd()}\n${text}` : text, updatedAt: Date.now() }
+          : n
       )
     );
   };
@@ -93,7 +111,7 @@ export function ScratchpadView({
       <div className="flex w-full shrink-0 flex-col border-b border-[var(--hairline)] bg-[var(--bg-rail)]/60 md:w-[240px] md:border-r md:border-b-0">
         <div className="flex items-center justify-between border-b border-[var(--hairline)] px-4 py-3">
           <span className="font-mono-tech text-[10.5px] tracking-[0.12em] text-[var(--ink-muted)]">
-            SCRATCHPAD ({notes.length})
+            Notes
           </span>
           <button
             type="button"
@@ -108,7 +126,7 @@ export function ScratchpadView({
         <div className="flex-1 overflow-y-auto p-2 space-y-1">
           {notes.length === 0 ? (
             <div className="px-3 py-6 text-[12px] text-[var(--ink-muted)]">
-              Create a quick voice-first note for rough drafts, thoughts, or messages.
+              No notes yet.
             </div>
           ) : (
             notes.map((n) => {
@@ -149,10 +167,10 @@ export function ScratchpadView({
         {!activeNote ? (
           <div className="flex flex-1 flex-col items-center justify-center text-center">
             <h2 className="font-editorial text-[26px] text-[var(--ink-primary)]">
-              Your voice scratchpad
+              Notes
             </h2>
             <p className="mt-2 max-w-sm text-[13px] text-[var(--ink-secondary)]">
-              Click New Note, focus the editor, and press ⌥ Space to speak raw ideas into clean drafts.
+              {isDesktop ? `Hold ${voiceKey} and talk, or type.` : "Talk or type."}
             </p>
             <button
               type="button"
@@ -160,7 +178,7 @@ export function ScratchpadView({
               className="mt-5 flex items-center gap-2 rounded-lg bg-[#D99B52] px-4 py-2 text-[13px] font-medium text-[#0D0C0B] hover:brightness-110"
             >
               <Plus className="h-4 w-4" />
-              New Scratchpad Note
+              New note
             </button>
           </div>
         ) : (
@@ -169,7 +187,7 @@ export function ScratchpadView({
               <div className="flex flex-wrap items-center gap-1.5">
                 <button
                   type="button"
-                  onClick={onToggleDictation}
+                  onClick={() => onToggleDictation(talkInto(activeNote.id))}
                   className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[12px] font-medium transition ${
                     isDictating
                       ? "bg-[#E04F33] text-white"
@@ -177,7 +195,7 @@ export function ScratchpadView({
                   }`}
                 >
                   <Mic className="h-3.5 w-3.5" />
-                  {isDictating ? "Stop Dictating" : "Dictate"}
+                  {isDictating ? "Stop" : "Talk"}
                 </button>
 
                 <button
@@ -221,14 +239,14 @@ export function ScratchpadView({
               type="text"
               value={activeNote.title}
               onChange={(e) => updateActive({ title: e.target.value })}
-              placeholder="Note title…"
+              placeholder="Title"
               className="font-editorial mt-5 bg-transparent text-[28px] text-[var(--ink-primary)] placeholder-[var(--ink-muted)] outline-none"
             />
 
             <textarea
               value={activeNote.content}
               onChange={(e) => updateActive({ content: e.target.value })}
-              placeholder="Start typing, or click here and press ⌥ Space to dictate straight into your Scratchpad…"
+              placeholder={isDesktop ? `Type, or hold ${voiceKey} and talk` : "Start typing"}
               className="mt-3 flex-1 resize-none bg-transparent text-[14.5px] leading-[1.7] text-[var(--ink-body)] placeholder-[var(--ink-muted)] outline-none"
             />
           </div>

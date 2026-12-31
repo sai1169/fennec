@@ -61,7 +61,7 @@ public class VoiceLogSyncService extends Service {
         } catch (Exception ignored) {
             // Fallback to direct background thread if OS restricts background FGS start right after boot
             Executors.newSingleThreadExecutor().submit(() -> {
-                VoiceLogQueueDb db = new VoiceLogQueueDb(appCtx);
+                VoiceLogQueueDb db = VoiceLogQueueDb.get(appCtx);
                 VoiceLogBackgroundProcessor.drainAllPending(appCtx, db, null);
             });
         }
@@ -77,7 +77,7 @@ public class VoiceLogSyncService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
-        queueDb = new VoiceLogQueueDb(this);
+        queueDb = VoiceLogQueueDb.get(this);
         connectivityManager = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
         createChannel();
     }
@@ -179,6 +179,7 @@ public class VoiceLogSyncService extends Service {
             networkCallback = new ConnectivityManager.NetworkCallback() {
                 @Override
                 public void onAvailable(Network network) {
+                    queueDb.retryAllNow();
                     scheduleDrainPass();
                 }
             };

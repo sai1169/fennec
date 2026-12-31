@@ -31,7 +31,7 @@ public class VoiceLogBootReceiver extends BroadcastReceiver {
 
         if (Intent.ACTION_BOOT_COMPLETED.equals(action)
             || Intent.ACTION_MY_PACKAGE_REPLACED.equals(action)) {
-            VoiceLogQueueDb db = new VoiceLogQueueDb(context);
+            VoiceLogQueueDb db = VoiceLogQueueDb.get(context);
             db.recoverInterruptedJournal();
             if (db.countPending() > 0 && VoiceLogBackgroundProcessor.hasConfiguredApiKeys(context)) {
                 VoiceLogSyncService.enqueueDrain(context);

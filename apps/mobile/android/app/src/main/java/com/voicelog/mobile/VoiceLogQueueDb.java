@@ -32,7 +32,8 @@ import org.json.JSONObject;
  */
 public class VoiceLogQueueDb extends SQLiteOpenHelper {
     private static final String DB_NAME = "fennec_offline_queue.sqlite";
-    private static final int DB_VERSION = 2;
+    private static final int DB_VERSION = 3;
+    private static VoiceLogQueueDb instance;
 
     public static class PendingChunkRow {
         public String id;
@@ -64,7 +65,16 @@ public class VoiceLogQueueDb extends SQLiteOpenHelper {
     private final File journalPcmFile;
     private final File journalMetaFile;
 
-    public VoiceLogQueueDb(Context context) {
+    /**
+     * One shared queue per process. Opening it resets parts a killed app left half done, so a second
+     * copy would also reset parts another service is working on and transcribe them twice.
+     */
+    public static synchronized VoiceLogQueueDb get(Context context) {
+        if (instance == null) instance = new VoiceLogQueueDb(context);
+        return instance;
+    }
+
+    private VoiceLogQueueDb(Context context) {
         super(context.getApplicationContext(), DB_NAME, null, DB_VERSION);
         this.audioDir = new File(context.getApplicationContext().getFilesDir(), "pending_audio");
         if (!this.audioDir.exists()) {
@@ -200,7 +210,8 @@ public class VoiceLogQueueDb extends SQLiteOpenHelper {
             "size_bytes INTEGER NOT NULL, " +
             "status TEXT NOT NULL DEFAULT 'pending', " +
             "retry_count INTEGER NOT NULL DEFAULT 0, " +
-            "last_error TEXT)"
+            "last_error TEXT, " +
+            "next_attempt_at INTEGER NOT NULL DEFAULT 0)"
         );
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_recorded_at ON pending_chunks (recorded_at ASC)");
         ensureV2Tables(db);
@@ -239,6 +250,9 @@ public class VoiceLogQueueDb extends SQLiteOpenHelper {
     public void onUpgrade(SQLiteDatabase db, int oldVersion, int newVersion) {
         if (oldVersion < 2) {
             ensureV2Tables(db);
+        }
+        if (oldVersion < 3) {
+            db.execSQL("ALTER TABLE pending_chunks ADD COLUMN next_attempt_at INTEGER NOT NULL DEFAULT 0");
         }
     }
 
@@ -319,10 +333,16 @@ public class VoiceLogQueueDb extends SQLiteOpenHelper {
         return 0;
     }
 
-    public synchronized void resetTranscribingToPending() {
-        getWritableDatabase().execSQL(
-            "UPDATE pending_chunks SET status = 'pending' WHERE status = 'transcribing'"
-        );
+    /** Parts that can be tried right now, leaving out those waiting after a failure. */
+    public synchronized int countDue() {
+        try (Cursor c = getReadableDatabase().rawQuery(
+            "SELECT COUNT(*) FROM pending_chunks WHERE status IN ('pending', 'failed') AND next_attempt_at <= ?",
+            new String[]{String.valueOf(System.currentTimeMillis())}
+        )) {
+            if (c.moveToFirst()) return c.getInt(0);
+        } catch (Exception ignored) {
+        }
+        return 0;
     }
 
     /**
@@ -330,15 +350,15 @@ public class VoiceLogQueueDb extends SQLiteOpenHelper {
      * Orders newest sessions first and chronological chunks within each session so active/recent
      * meetings finish fastest.
      */
-    public synchronized PendingChunkRow claimNextPendingChunk(int maxRetries) {
+    public synchronized PendingChunkRow claimNextPendingChunk() {
         try (Cursor c = getReadableDatabase().rawQuery(
             "SELECT id, session_id, chunk_index, speaker, recorded_at, start_offset_sec, " +
             "end_offset_sec, duration_sec, mime_type, file_path, size_bytes, retry_count " +
             "FROM pending_chunks " +
-            "WHERE status IN ('pending', 'failed') AND retry_count < ? " +
+            "WHERE status IN ('pending', 'failed') AND next_attempt_at <= ? " +
             "ORDER BY (SELECT MAX(recorded_at) FROM pending_chunks p2 WHERE p2.session_id = pending_chunks.session_id) DESC, " +
             "chunk_index ASC, recorded_at ASC LIMIT 1",
-            new String[]{String.valueOf(maxRetries)}
+            new String[]{String.valueOf(System.currentTimeMillis())}
         )) {
             if (!c.moveToFirst()) return null;
             PendingChunkRow row = new PendingChunkRow();
@@ -399,7 +419,11 @@ public class VoiceLogQueueDb extends SQLiteOpenHelper {
         completeChunk(chunk.id, !keepAudioForWebView);
     }
 
-    public synchronized JSArray drainCompletedResults(int limit) {
+    /**
+     * Returns finished parts without removing them. The app calls {@link #ackCompletedResult} once a
+     * part is safely stored, so closing the app halfway never loses a transcript or its audio.
+     */
+    public synchronized JSArray listCompletedResults(int limit) {
         JSArray out = new JSArray();
         try (Cursor c = getReadableDatabase().rawQuery(
             "SELECT chunk_id, session_id, chunk_index, channel, start_offset_sec, end_offset_sec, " +
@@ -427,19 +451,30 @@ public class VoiceLogQueueDb extends SQLiteOpenHelper {
                         try {
                             byte[] bytes = readAllBytes(f);
                             item.put("audioBase64", Base64.encodeToString(bytes, Base64.NO_WRAP));
-                            // Clean up temporary audio file now that WebView is ingesting it into IndexedDB
-                            //noinspection ResultOfMethodCallIgnored
-                            f.delete();
                         } catch (Exception ignored) {
                         }
                     }
                 }
                 out.put(item);
-                getWritableDatabase().delete("completed_results", "chunk_id = ?", new String[]{chunkId});
             }
         } catch (Exception ignored) {
         }
         return out;
+    }
+
+    public synchronized void ackCompletedResult(String chunkId) {
+        String path = null;
+        try (Cursor c = getReadableDatabase().rawQuery(
+            "SELECT file_path FROM completed_results WHERE chunk_id = ?",
+            new String[]{chunkId}
+        )) {
+            if (c.moveToFirst() && !c.isNull(0)) path = c.getString(0);
+        }
+        getWritableDatabase().delete("completed_results", "chunk_id = ?", new String[]{chunkId});
+        if (path != null) {
+            //noinspection ResultOfMethodCallIgnored
+            new File(path).delete();
+        }
     }
 
     public synchronized void enqueueWav16kMono(
@@ -660,11 +695,26 @@ public class VoiceLogQueueDb extends SQLiteOpenHelper {
         getWritableDatabase().delete("pending_chunks", "id = ?", new String[]{chunkId});
     }
 
+    /** Waits longer after each failure (10 s up to 15 min) but never gives up on recorded audio. */
     public synchronized void failChunk(String chunkId, String error) {
+        int retries = 0;
+        try (Cursor c = getReadableDatabase().rawQuery(
+            "SELECT retry_count FROM pending_chunks WHERE id = ?",
+            new String[]{chunkId}
+        )) {
+            if (c.moveToFirst()) retries = c.getInt(0);
+        }
+        long waitMs = Math.min(15 * 60_000L, 10_000L << Math.min(retries, 7));
         getWritableDatabase().execSQL(
-            "UPDATE pending_chunks SET status = 'failed', retry_count = retry_count + 1, last_error = ? WHERE id = ?",
-            new Object[]{error, chunkId}
+            "UPDATE pending_chunks SET status = 'failed', retry_count = retry_count + 1, last_error = ?, " +
+            "next_attempt_at = ? WHERE id = ?",
+            new Object[]{error, System.currentTimeMillis() + waitMs, chunkId}
         );
+    }
+
+    /** Tries everything again now, for the Retry button and when the internet comes back. */
+    public synchronized void retryAllNow() {
+        getWritableDatabase().execSQL("UPDATE pending_chunks SET next_attempt_at = 0 WHERE status = 'failed'");
     }
 
     private static byte[] readAllBytes(File file) throws IOException {

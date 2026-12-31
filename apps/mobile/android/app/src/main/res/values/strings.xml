@@ -4,4 +4,7 @@
     <string name="title_activity_main">Fennec</string>
     <string name="package_name">com.voicelog.mobile</string>
     <string name="custom_url_scheme">com.voicelog.mobile</string>
+    <string name="voice_typing_name">Fennec voice typing</string>
+    <string name="voice_typing_summary">Talk instead of typing, in any app</string>
+    <string name="voice_typing_description">Shows a small microphone button above your keyboard. Tap it, talk, and Fennec writes the text where your cursor is.\n\nFennec uses this permission only to see when the keyboard is open and to type your words. It does not read or save what is on your screen, and it stays away from password fields.</string>
 </resources>

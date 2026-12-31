@@ -1,5 +1,9 @@
 apply plugin: 'com.android.application'
 
+// One version number for every platform, kept in the main package.json
+def fennecVersion = new groovy.json.JsonSlurper().parse(file('../../../../package.json')).version
+def (vMajor, vMinor, vPatch) = fennecVersion.tokenize('.')*.toInteger()
+
 android {
     namespace "com.voicelog.mobile"
     compileSdk rootProject.ext.compileSdkVersion
@@ -7,8 +11,8 @@ android {
         applicationId "com.voicelog.mobile"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 1
-        versionName "1.0"
+        versionCode vMajor * 1000000 + vMinor * 1000 + vPatch
+        versionName fennecVersion
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
              // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.

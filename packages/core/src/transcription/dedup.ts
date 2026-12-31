@@ -1,20 +1,28 @@
 import type { TranscriptSegment } from "../types.js";
 
 function normalizeWords(text: string): string[] {
-  return text
-    .toLowerCase()
-    .replace(/[^a-z0-9\s]/g, " ")
-    .split(/\s+/)
-    .filter((w) => w.length >= 2);
+  return text.toLowerCase().normalize("NFC").match(/[\p{L}\p{M}\p{N}]{2,}/gu) ?? [];
+}
+
+/** Length of the longest run of shared words that keeps their order. */
+function sharedInOrder(a: string[], b: string[]): number {
+  let prev = new Array<number>(b.length + 1).fill(0);
+  for (const w of a) {
+    const cur = [0];
+    for (let j = 0; j < b.length; j++) {
+      cur.push(w === b[j] ? prev[j] + 1 : Math.max(prev[j + 1], cur[j]));
+    }
+    prev = cur;
+  }
+  return prev[b.length];
 }
 
 /**
- * Detects whether a `me` microphone turn is actually acoustic echo / speaker bleed
- * from a remote caller already captured on the clean `others` system audio channel.
+ * Detects a `me` line that is really the other side of the call, played by the laptop speakers and
+ * picked up by the microphone.
  *
- * When recording on laptop speakers (without headphones), the mic hears remote voices
- * and would otherwise duplicate them as "Me". If >= 60% of the candidate `me` words
- * overlap with an `others` turn within ±18 seconds, we treat it as speaker bleed.
+ * An echo repeats the same words, in the same order, at almost the same moment. All three are
+ * required: people constantly reuse each other's words when replying, and those lines are real.
  */
 export function isAcousticEchoBleed(opts: {
   candidateText: string;
@@ -23,34 +31,30 @@ export function isAcousticEchoBleed(opts: {
   existingSegments: TranscriptSegment[];
   windowSec?: number;
 }): boolean {
-  const candWords = normalizeWords(opts.candidateText);
-  if (candWords.length < 2) {
-    return false;
-  }
-
-  // Short 2-word echoes (e.g. "okay sure" bleeding from laptop speakers) require a tight ±6s window & 100% match
-  const windowSec = candWords.length === 2 ? Math.min(opts.windowSec ?? 18, 6) : (opts.windowSec ?? 18);
-  const nearbyOthers = opts.existingSegments.filter(
-    (s) =>
-      s.speaker !== "me" &&
-      s.endOffsetSec >= opts.candidateStartSec - windowSec &&
-      s.startOffsetSec <= opts.candidateEndSec + windowSec
-  );
-
-  if (nearbyOthers.length === 0) return false;
-
-  const othersWordSet = new Set<string>();
-  for (const seg of nearbyOthers) {
-    for (const w of normalizeWords(seg.text)) {
-      othersWordSet.add(w);
-    }
-  }
-
-  let matched = 0;
-  for (const w of candWords) {
-    if (othersWordSet.has(w)) matched++;
-  }
-
-  const containment = matched / candWords.length;
-  return candWords.length === 2 ? containment >= 1.0 : containment >= 0.6;
+  const cand = normalizeWords(opts.candidateText);
+  if (cand.length < 2) return false;
+  const windowSec = opts.windowSec ?? 4;
+  const others = opts.existingSegments
+    .filter(
+      (s) =>
+        s.speaker !== "me" &&
+        s.endOffsetSec >= opts.candidateStartSec - windowSec &&
+        s.startOffsetSec <= opts.candidateEndSec + windowSec
+    )
+    .sort((a, b) => a.startOffsetSec - b.startOffsetSec)
+    // Word timings narrow a long line down to what was being said at that moment.
+    .flatMap((s) =>
+      s.words?.length
+        ? normalizeWords(
+            s.words
+              .filter((w) => w.e >= opts.candidateStartSec - windowSec && w.s <= opts.candidateEndSec + windowSec)
+              .map((w) => w.w)
+              .join(" ")
+          )
+        : normalizeWords(s.text)
+    );
+  if (others.length === 0) return false;
+  // Short lines match by chance easily, so they must match completely.
+  const needed = cand.length <= 3 ? 1 : cand.length <= 6 ? 0.8 : 0.65;
+  return sharedInOrder(cand, others) / cand.length >= needed;
 }

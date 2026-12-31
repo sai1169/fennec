@@ -9,6 +9,47 @@ import { callGeminiGenerateContent } from "../transcription/gemini.js";
 
 export type SummaryDetailLevel = "quick" | "deep";
 
+/** Below this, a short brief says everything; above it, a real meeting needs topics and decisions. */
+const QUICK_SUMMARY_MAX_WORDS = 350;
+
+/** Picks how detailed an automatic summary should be from how much was actually said. */
+export function chooseSummaryDetail(
+  segments: Array<Pick<TranscriptSegment, "text">>,
+  style: "auto" | "quick" | "deep" = "auto"
+): SummaryDetailLevel {
+  if (style !== "auto") return style;
+  let words = 0;
+  for (const s of segments) {
+    words += s.text.split(/\s+/).length;
+    if (words > QUICK_SUMMARY_MAX_WORDS) return "deep";
+  }
+  return "quick";
+}
+
+const taskWords = (text: string) => new Set(text.toLowerCase().match(/[\p{L}\p{M}\p{N}]{3,}/gu) ?? []);
+
+/**
+ * Combines regenerated action items with the previous list, keeping ticks and any item the user
+ * typed in themselves.
+ */
+export function mergeActionItems(previous: ActionItem[], next: ActionItem[]): ActionItem[] {
+  const unmatched = [...previous];
+  const merged = next.map((item) => {
+    const words = taskWords(item.task);
+    const at = unmatched.findIndex((old) => {
+      const oldWords = taskWords(old.task);
+      const shared = [...words].filter((w) => oldWords.has(w)).length;
+      return shared > 0 && shared / Math.max(words.size, oldWords.size) >= 0.6;
+    });
+    if (at < 0) return item;
+    const [old] = unmatched.splice(at, 1);
+    return { ...item, id: old.id, done: old.done };
+  });
+  // Generated ids end in an index (act-<time>-<n>); typed ones do not.
+  const typed = unmatched.filter((old) => /^act-\d+$/.test(old.id));
+  return [...merged, ...typed];
+}
+
 export interface GeneratedSessionMetadata {
   suggestedTitle: string;
   tags: string[];
@@ -97,9 +138,34 @@ function resolveDisplaySpeaker(
 
 function formatOffsetMmSs(offsetSec: number): string {
   const total = Math.max(0, Math.floor(offsetSec));
-  const mm = String(Math.floor(total / 60)).padStart(2, "0");
+  const hours = Math.floor(total / 3600);
+  const mm = String(Math.floor(total / 60) % 60).padStart(2, "0");
   const ss = String(total % 60).padStart(2, "0");
-  return `${mm}:${ss}`;
+  return hours > 0 ? `${hours}:${mm}:${ss}` : `${mm}:${ss}`;
+}
+
+/** One line per speaker turn. Joining consecutive lines of one person saves tokens and reads better. */
+function buildTranscriptLines(session: RecordingSession, segments: TranscriptSegment[]): string[] {
+  const ordered = [...segments].sort(
+    (a, b) => a.startOffsetSec - b.startOffsetSec || a.recordedAt - b.recordedAt
+  );
+  const lines: string[] = [];
+  let speaker = "";
+  let lastEnd = 0;
+  let length = 0;
+  for (const seg of ordered) {
+    const label = resolveDisplaySpeaker(seg, session.speakerMap);
+    if (label === speaker && seg.startOffsetSec - lastEnd < 20 && length < 900) {
+      lines[lines.length - 1] += ` ${seg.text}`;
+      length += seg.text.length;
+    } else {
+      lines.push(`[${formatOffsetMmSs(seg.startOffsetSec)}] ${label}: ${seg.text}`);
+      length = seg.text.length;
+    }
+    speaker = label;
+    lastEnd = seg.endOffsetSec;
+  }
+  return lines;
 }
 
 async function callGroqJsonSummary(opts: {
@@ -107,6 +173,7 @@ async function callGroqJsonSummary(opts: {
   model: string;
   prompt: string;
   maxTokens: number;
+  deep?: boolean;
   fetchImpl?: typeof fetch;
 }): Promise<string> {
   const fetchFn = opts.fetchImpl ?? fetch;
@@ -124,8 +191,11 @@ async function callGroqJsonSummary(opts: {
       messages: [
         {
           role: "system",
-          content:
-            "Return ONLY valid JSON matching keys: suggestedTitle (string), overview (string), keyPoints (string[]), actionItems ([{owner, task, priority}]), tags (string[]).",
+          content: `Return ONLY valid JSON matching keys: suggestedTitle (string), overview (string), ${
+            opts.deep
+              ? "speakers ([{label, role}]), topics ([{heading, timestamp, bullets: string[]}]), decisions (string[]), "
+              : ""
+          }keyPoints (string[]), actionItems ([{owner, task, priority}]), tags (string[]).`,
         },
         { role: "user", content: opts.prompt },
       ],
@@ -140,12 +210,56 @@ async function callGroqJsonSummary(opts: {
   return data.choices?.[0]?.message?.content?.trim() ?? "";
 }
 
+interface ParsedSummary {
+  suggestedTitle?: string;
+  overview?: string;
+  speakers?: Array<{ label?: string; role?: string }>;
+  topics?: Array<{ heading?: string; timestamp?: string; bullets?: string[] }>;
+  decisions?: string[];
+  keyPoints?: string[];
+  actionItems?: Array<{ owner?: string; task?: string; priority?: string }>;
+  tags?: string[];
+}
+
+/** Parses a model's JSON reply, or returns null if it was cut off or malformed. */
+function parseSummaryJson(raw: string): ParsedSummary | null {
+  const from = raw.indexOf("{");
+  const to = raw.lastIndexOf("}");
+  if (from < 0 || to <= from) return null;
+  try {
+    const parsed = JSON.parse(raw.slice(from, to + 1)) as ParsedSummary;
+    return parsed.overview?.trim() ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Around two hours of talk. Longer transcripts are read in parts so the middle is not skimmed. */
+const SINGLE_PASS_CHARS = 90_000;
+const PART_CHARS = 60_000;
+
+function splitLines(lines: string[], maxChars: number): string[] {
+  const parts: string[] = [];
+  let cur: string[] = [];
+  let size = 0;
+  for (const line of lines) {
+    if (size + line.length > maxChars && cur.length > 0) {
+      parts.push(cur.join("\n"));
+      cur = [];
+      size = 0;
+    }
+    cur.push(line);
+    size += line.length + 1;
+  }
+  if (cur.length > 0) parts.push(cur.join("\n"));
+  return parts;
+}
+
 /**
  * Generates either:
- * - `"quick"` (default): ultra-compact, low-token summary (~1-2s, <=450 output tokens) so every
- *   2-minute or 1-hour meeting gets a crisp title, 2-sentence brief & key bullets automatically.
- * - `"deep"` (optional on-demand): full executive brief with speaker roles, timestamped topics,
- *   decisions & exhaustive action items.
+ * - `"quick"`: a compact brief (title, 1-2 sentences, key bullets, next steps) for short recordings.
+ * - `"deep"`: speaker roles, timestamped topics, decisions and every action item. Very long
+ *   meetings are read part by part first, then combined.
  */
 export async function generateSessionSummary(opts: {
   apiKey: string;
@@ -156,13 +270,14 @@ export async function generateSessionSummary(opts: {
   detailLevel?: SummaryDetailLevel;
   session: RecordingSession;
   segments: TranscriptSegment[];
+  /** Names and terms the user saved, so the summary spells them correctly. */
+  vocabulary?: string[];
+  onProgress?: (done: number, total: number) => void;
   fetchImpl?: typeof fetch;
 }): Promise<GeneratedSessionMetadata & { modelUsed: string }> {
   const detailLevel: SummaryDetailLevel = opts.detailLevel ?? "deep";
-  const ordered = [...opts.segments].sort(
-    (a, b) => a.startOffsetSec - b.startOffsetSec || a.recordedAt - b.recordedAt
-  );
-  if (ordered.length === 0) {
+  const lines = buildTranscriptLines(opts.session, opts.segments);
+  if (lines.length === 0) {
     return {
       suggestedTitle: opts.session.title,
       tags: opts.session.tags,
@@ -176,136 +291,145 @@ export async function generateSessionSummary(opts: {
     };
   }
 
-  const transcriptText = ordered
-    .map((seg) => {
-      const mmss = formatOffsetMmSs(seg.startOffsetSec);
-      const speakerLabel = resolveDisplaySpeaker(seg, opts.session.speakerMap);
-      return `[${mmss}] ${speakerLabel}: ${seg.text}`;
-    })
-    .join("\n");
-
-  const prompt =
-    detailLevel === "quick"
+  const startedAt = new Date(opts.session.startedAt);
+  const notes = opts.session.notes?.trim();
+  const vocabulary = (opts.vocabulary ?? []).slice(0, 200);
+  const context = [
+    `Session mode: ${opts.session.mode}`,
+    `Date: ${startedAt.toDateString()}`,
+    ...(vocabulary.length > 0 ? [`Correct spellings of names and terms: ${vocabulary.join(", ")}`] : []),
+    ...(notes
       ? [
-          "Write a compact, low-token summary of this meeting/voice note.",
-          "The transcript may mix English, Hindi/Hinglish, and Telugu/Tenglish. Write clearly in English.",
+          "The user's own notes. Treat them as important: cover what they mention, and trust them over the transcript where they differ:",
+          notes.slice(0, 8000),
+        ]
+      : []),
+  ];
+  const sharedRules = [
+    "The transcript mixes English, Hindi/Hinglish and Telugu/Tenglish, often within one sentence, and is written by speech recognition, so some words are misheard. Work out the intended meaning from context and write in clear English.",
+    '"Me" is the user this summary is for.',
+    "Use only what was said. Never invent names, numbers, dates or commitments.",
+  ];
+
+  const buildPrompt = (transcript: string, fromParts: boolean) =>
+    (detailLevel === "quick"
+      ? [
+          "Write a compact summary of this meeting/voice note.",
+          ...sharedRules,
           "Return compact JSON with ONLY:",
           "- suggestedTitle: 3-6 words",
           "- overview: 1-2 short sentences (max 45 words total)",
           "- keyPoints: 2-4 crisp bullets (max 15 words each)",
           "- actionItems: 0-4 concrete next steps (only if mentioned, else []) with owner & priority",
           "- tags: 2-4 lowercase single-word tags",
-          "",
-          `Session mode: ${opts.session.mode}`,
-          "Transcript:",
-          transcriptText,
-        ].join("\n")
+        ]
       : [
-          "You are an executive meeting note-taker (like Wispr Flow / Granola) summarizing an online meeting, in-real-life conversation, or personal voice log.",
-          "The transcript may freely mix English, Hindi/Hinglish, and Telugu/Tenglish. Understand all three languages accurately and write a crisp, structured brief in clear English while preserving exact names, figures, dates, commitments, and technical details.",
+          "You take notes for someone who is in meetings all day. They will read this instead of the transcript, so it must tell them what happened, what was decided, and what they have to do.",
+          ...sharedRules,
           "Guidelines:",
-          "- suggestedTitle: Concise 3-7 word descriptive meeting title.",
-          "- overview: 2-4 sentence executive summary of the conversation and main outcomes.",
-          "- speakers: List each detected speaker (e.g. Me, Speaker 1, Speaker 2, or inferred name) with their concise role/perspective.",
-          "- topics: Group major discussion sections with their approximate MM:SS timestamp and 2-4 concise bullet takeaways each.",
-          "- decisions: Concrete conclusions, agreements, or key findings made during the session.",
-          "- keyPoints: Top 4-8 crisp high-signal bullet points across the whole session.",
-          "- actionItems: Every concrete follow-up, deliverable, or next step with clear owner (Me / Speaker 1 / person name) and priority (high | medium | low).",
+          "- suggestedTitle: 3-7 words naming the actual subject, not a generic title like \"Team meeting\".",
+          "- overview: 2-4 sentences. Start with the outcome, not with \"The meeting discussed\".",
+          "- speakers: each speaker with a short role or perspective. Use a real name only if someone is clearly called by it.",
+          "- topics: one entry per subject in time order, with the timestamp where it starts (copied from the transcript) and 2-4 bullets holding the specifics: numbers, names, reasons, problems.",
+          "- decisions: only what was actually agreed. Leave out ideas that were just raised.",
+          "- keyPoints: the 4-8 things most worth remembering. Start unresolved ones with \"Open question:\".",
+          "- actionItems: every commitment, starting with the ones for Me. Include the deadline in the task when one was given. If nobody took it on, set owner to \"Unassigned\". Priority is high | medium | low.",
           "- tags: 2-6 short lowercase topic tags.",
-          "",
-          `Session mode: ${opts.session.mode}`,
-          "Transcript:",
-          transcriptText,
-        ].join("\n");
+        ]
+    )
+      .concat([
+        "",
+        ...context,
+        fromParts
+          ? "Below are detailed notes taken from consecutive parts of one long meeting. Merge them into a single summary: combine repeated subjects, drop duplicates, and let later parts override earlier ones."
+          : "Transcript:",
+        transcript,
+      ])
+      .join("\n");
 
-  const modelsToTry =
-    detailLevel === "quick"
-      ? Array.from(
-          new Set(
-            [
-              "gemini-3.1-flash-lite",
-              "gemini-3.5-flash-lite",
-              opts.fallbackModel,
-              opts.model,
-            ].filter((m): m is string => Boolean(m && m.trim()))
-          )
-        )
-      : Array.from(
-          new Set(
-            [
-              opts.model,
-              opts.fallbackModel ?? "gemini-3.6-flash",
-              "gemini-3.5-flash-lite",
-              "gemini-3.1-flash-lite",
-            ].filter((m): m is string => Boolean(m && m.trim()))
-          )
-        );
+  const unique = (list: Array<string | undefined>) =>
+    // Speech-to-text models cannot write summaries
+    Array.from(new Set(list.filter((m): m is string => Boolean(m?.trim()) && !/transcribe/i.test(m!))));
+  const quickModels = unique(["gemini-3.1-flash-lite", "gemini-3.5-flash-lite", opts.fallbackModel, opts.model]);
+  const deepModels = unique([
+    opts.model,
+    opts.fallbackModel,
+    "gemini-3.6-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+  ]);
 
-  const maxOutputTokens = detailLevel === "quick" ? 480 : 8192;
-  const schema = detailLevel === "quick" ? QUICK_SUMMARY_SCHEMA : DEEP_SUMMARY_SCHEMA;
-
-  let rawJson = "";
-  let modelUsed = modelsToTry[0] ?? opts.model;
-  let lastErr: unknown = null;
-
-  if (opts.apiKey.trim()) {
-    for (const candidateModel of modelsToTry) {
+  /** Tries each model in turn. A cut-off or malformed reply counts as a failure, like an error. */
+  const run = async (
+    prompt: string,
+    models: string[],
+    quick: boolean
+  ): Promise<{ parsed: ParsedSummary; model: string }> => {
+    let lastErr: unknown = null;
+    if (opts.apiKey.trim()) {
+      let cutOff = false;
+      for (const model of models) {
+        try {
+          const raw = await callGeminiGenerateContent({
+            apiKey: opts.apiKey,
+            model,
+            responseMimeType: "application/json",
+            responseSchema: quick ? QUICK_SUMMARY_SCHEMA : DEEP_SUMMARY_SCHEMA,
+            temperature: 0.15,
+            disableThinking: true,
+            maxOutputTokens: quick ? (cutOff ? 1024 : 480) : 8192,
+            timeoutMs: quick ? 28_000 : 90_000,
+            parts: [{ text: prompt }],
+            fetchImpl: opts.fetchImpl,
+          });
+          const parsed = parseSummaryJson(raw);
+          if (parsed) return { parsed, model };
+          cutOff = true;
+          lastErr = new Error("The summary came back incomplete.");
+        } catch (err) {
+          lastErr = err;
+        }
+      }
+    }
+    // Groq keeps summaries working when Gemini's free quota is used up or only a Groq key is set
+    if (opts.groqApiKey?.trim()) {
+      const model = opts.groqModel?.trim() || "qwen/qwen3.8-27b";
       try {
-        rawJson = await callGeminiGenerateContent({
-          apiKey: opts.apiKey,
-          model: candidateModel,
-          responseMimeType: "application/json",
-          responseSchema: schema,
-          temperature: 0.15,
-          disableThinking: true,
-          maxOutputTokens,
-          parts: [{ text: prompt }],
+        const raw = await callGroqJsonSummary({
+          groqApiKey: opts.groqApiKey,
+          model,
+          prompt,
+          maxTokens: quick ? 480 : 4096,
+          deep: !quick,
           fetchImpl: opts.fetchImpl,
         });
-        if (rawJson.trim()) {
-          modelUsed = candidateModel;
-          break;
-        }
+        const parsed = parseSummaryJson(raw);
+        if (parsed) return { parsed, model };
+        lastErr = new Error("The summary came back incomplete.");
       } catch (err) {
         lastErr = err;
       }
     }
-  }
-
-  // Automatic Groq LLM fallback so summaries still succeed if Gemini quota is busy or only Groq key is set
-  if (!rawJson.trim() && opts.groqApiKey?.trim()) {
-    try {
-      const gm = opts.groqModel?.trim() || "qwen/qwen3.8-27b";
-      rawJson = await callGroqJsonSummary({
-        groqApiKey: opts.groqApiKey,
-        model: gm,
-        prompt,
-        maxTokens: maxOutputTokens,
-        fetchImpl: opts.fetchImpl,
-      });
-      if (rawJson.trim()) {
-        modelUsed = gm;
-      }
-    } catch (err) {
-      lastErr = err;
-    }
-  }
-
-  if (!rawJson.trim()) {
     throw lastErr instanceof Error ? lastErr : new Error("Summary generation returned empty output.");
-  }
-
-  const cleaned = rawJson.replace(/^```json\s*/i, "").replace(/```\s*$/i, "").trim();
-  const parsed = JSON.parse(cleaned) as {
-    suggestedTitle?: string;
-    overview?: string;
-    speakers?: Array<{ label?: string; role?: string }>;
-    topics?: Array<{ heading?: string; timestamp?: string; bullets?: string[] }>;
-    decisions?: string[];
-    keyPoints?: string[];
-    actionItems?: Array<{ owner?: string; task?: string; priority?: string }>;
-    tags?: string[];
   };
+
+  const fullText = lines.join("\n");
+  let result: { parsed: ParsedSummary; model: string };
+  if (detailLevel === "deep" && fullText.length > SINGLE_PASS_CHARS) {
+    const parts = splitLines(lines, PART_CHARS);
+    const notesByPart: string[] = [];
+    for (const [i, part] of parts.entries()) {
+      opts.onProgress?.(i, parts.length + 1);
+      // Reading the parts is simpler work, so it uses the lighter models and saves the main quota.
+      const { parsed } = await run(buildPrompt(part, false), unique(["gemini-3.5-flash-lite", ...deepModels]), false);
+      notesByPart.push(`Part ${i + 1} of ${parts.length}:\n${JSON.stringify(parsed)}`);
+    }
+    opts.onProgress?.(parts.length, parts.length + 1);
+    result = await run(buildPrompt(notesByPart.join("\n\n"), true), deepModels, false);
+  } else {
+    result = await run(buildPrompt(fullText, false), detailLevel === "quick" ? quickModels : deepModels, detailLevel === "quick");
+  }
+  const { parsed, model: modelUsed } = result;
 
   const actionItems: ActionItem[] = (parsed.actionItems ?? [])
     .filter((item) => Boolean(item.task?.trim()))
@@ -315,7 +439,7 @@ export async function generateSessionSummary(opts: {
         p === "high" || p === "medium" || p === "low" ? p : "medium";
       return {
         id: `act-${Date.now()}-${idx}`,
-        owner: item.owner?.trim() || "Me",
+        owner: item.owner?.trim() || "Unassigned",
         task: item.task!.trim(),
         done: false,
         priority,
@@ -382,16 +506,7 @@ export async function runMeetingAction(opts: {
   instruction: string;
   fetchImpl?: typeof fetch;
 }): Promise<{ text: string; modelUsed: string }> {
-  const ordered = [...opts.segments].sort(
-    (a, b) => a.startOffsetSec - b.startOffsetSec || a.recordedAt - b.recordedAt
-  );
-  const transcriptText = ordered
-    .map((seg) => {
-      const mmss = formatOffsetMmSs(seg.startOffsetSec);
-      const speakerLabel = resolveDisplaySpeaker(seg, opts.session.speakerMap);
-      return `[${mmss}] ${speakerLabel}: ${seg.text}`;
-    })
-    .join("\n");
+  const transcriptText = buildTranscriptLines(opts.session, opts.segments).join("\n");
 
   const notesBlock = opts.session.notes?.trim()
     ? `\nUser's personal notes ("My thoughts"):\n${opts.session.notes.trim()}\n`
@@ -435,7 +550,8 @@ export async function runMeetingAction(opts: {
           model: candidateModel,
           temperature: 0.25,
           disableThinking: true,
-          maxOutputTokens: 1600,
+          maxOutputTokens: 3000,
+          timeoutMs: 60_000,
           parts: [{ text: fullPrompt }],
           fetchImpl: opts.fetchImpl,
         });

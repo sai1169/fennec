@@ -72,6 +72,10 @@ export interface ActionItem {
 export interface SpeakerRosterEntry {
   label: string;
   notes?: string;
+  /** On-device voiceprint used to recognise this speaker in later chunks. Never synced. */
+  voice?: number[];
+  /** Seconds of speech behind `voice`. */
+  voiceSec?: number;
 }
 
 export interface MeetingTopic {
@@ -233,6 +237,8 @@ export interface UserPreferences {
   autoDeleteAudioAfterTranscribe: boolean;
   keepMeetingAudio: boolean;
   autoSummarizeMeetings: boolean;
+  /** `auto` writes full notes for real meetings and a short brief for quick recordings. */
+  summaryStyle: "auto" | "quick" | "deep";
   autoRecordDetectedMeetings: boolean;
   autoExportMarkdownDir: string;
   recordShortcut: string;
@@ -261,7 +267,7 @@ export const DEFAULT_PROVIDER_KEYS: LocalProviderKeys = {
 
 export const DEFAULT_USER_PREFERENCES: UserPreferences = {
   scriptMode: "romanized",
-  chunkDurationSec: 12,
+  chunkDurationSec: 30,
   primaryProvider: "gemini",
   meetingTranscriptionMode: "diarized",
   dictationProfile: "wispr_fast",
@@ -271,6 +277,7 @@ export const DEFAULT_USER_PREFERENCES: UserPreferences = {
   autoDeleteAudioAfterTranscribe: true,
   keepMeetingAudio: true,
   autoSummarizeMeetings: true,
+  summaryStyle: "auto",
   autoRecordDetectedMeetings: false,
   autoExportMarkdownDir: "",
   recordShortcut: "CommandOrControl+Shift+R",

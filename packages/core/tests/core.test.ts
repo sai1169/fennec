@@ -1159,7 +1159,11 @@ describe("1-Hour Meeting Hardening: 6-Model Quota Waterfall, Hinglish Guard & Ec
       if (url.includes("api.groq.com/openai/v1/chat/completions")) {
         const body = JSON.parse(String(init?.body ?? "{}")) as { messages?: Array<{ content?: string }> };
         const txt = body.messages?.[1]?.content ?? "";
-        const rom = txt.includes("सभा") ? "Sabha ki karyavahi." : "Vayovriddhulu.";
+        // All turns of a chunk arrive in one numbered request
+        const rom = txt
+          .split("\n")
+          .map((l) => `${l.split("|")[0]}| ${l.includes("सभा") ? "Sabha ki karyavahi." : "Vayovriddhulu."}`)
+          .join("\n");
         return new Response(
           JSON.stringify({ choices: [{ message: { content: rom } }] }),
           { status: 200 }

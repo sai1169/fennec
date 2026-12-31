@@ -6,14 +6,18 @@ import {
   type ScratchpadNote,
   type UserPreferences,
 } from "@voicelog/core";
+import { detectDevicePlatform, isTauriDesktop } from "./platform";
 
 const KEYS_STORAGE = "voicelog_local_keys_v1";
 const PREFS_STORAGE = "voicelog_prefs_v1";
 const FIREBASE_CONFIG_STORAGE = "voicelog_firebase_config_v1";
 const SCRATCHPAD_STORAGE = "voicelog_scratchpad_v1";
+function isMacDesktop(): boolean {
+  return isTauriDesktop() && detectDevicePlatform() === "macos";
+}
+
+const MIGRATED_FN_KEY = "fennec_voice_key_fn_v1";
 const MIGRATED_ALTSPACE_KEY = "voicelog_migrated_altspace_v2";
-const MIGRATED_CHUNK60_KEY = "voicelog_migrated_chunk60_v2";
-const MIGRATED_CHUNK20_KEY = "voicelog_migrated_chunk20_v4";
 const MIGRATED_MEETING_MODEL_KEY = "voicelog_migrated_meeting_v3";
 const MIGRATED_TRANSCRIBE1_KEY = "voicelog_migrated_transcribe1_v5";
 
@@ -71,8 +75,8 @@ export function saveProviderKeys(keys: LocalProviderKeys): void {
 export function loadUserPreferences(): UserPreferences {
   try {
     const raw = localStorage.getItem(PREFS_STORAGE);
-    if (!raw) return { ...DEFAULT_USER_PREFERENCES };
-    const merged = { ...DEFAULT_USER_PREFERENCES, ...(JSON.parse(raw) as Partial<UserPreferences>) };
+    if (!raw && !isMacDesktop()) return { ...DEFAULT_USER_PREFERENCES };
+    const merged = { ...DEFAULT_USER_PREFERENCES, ...(JSON.parse(raw ?? "{}") as Partial<UserPreferences>) };
     let prefsDirty = false;
     // One-time upgrade from legacy Backquote (which required Accessibility) -> reliable global Alt+Space (⌥ Space)
     if (merged.dictationShortcut === "Backquote" && !localStorage.getItem(MIGRATED_ALTSPACE_KEY)) {
@@ -80,14 +84,10 @@ export function loadUserPreferences(): UserPreferences {
       localStorage.setItem(MIGRATED_ALTSPACE_KEY, "1");
       prefsDirty = true;
     }
-    // One-time upgrade from legacy 60s/120s -> snappy 20s live chunks (cuts live wait 3-4x)
-    if (
-      (merged.chunkDurationSec === 120 || merged.chunkDurationSec === 60 || merged.chunkDurationSec === 30) &&
-      !localStorage.getItem(MIGRATED_CHUNK20_KEY)
-    ) {
-      merged.chunkDurationSec = 20;
-      localStorage.setItem(MIGRATED_CHUNK20_KEY, "1");
-      localStorage.setItem(MIGRATED_CHUNK60_KEY, "1");
+    // Voice typing moved to the fn key on the Mac, as in other dictation apps
+    if (isMacDesktop() && !localStorage.getItem(MIGRATED_FN_KEY)) {
+      merged.dictationShortcut = "Fn";
+      localStorage.setItem(MIGRATED_FN_KEY, "1");
       prefsDirty = true;
     }
     if (prefsDirty) {

@@ -1,6 +1,19 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { BarChart3, Check, Copy, FileText, Home, Loader2, Menu, Mic, Pause, Play, Settings, Sparkles, X } from "lucide-react";
 import {
+  FileText,
+  Home,
+  Loader2,
+  Menu,
+  NotebookPen,
+  Pause,
+  Play,
+  Settings,
+  Sparkles,
+  X,
+} from "lucide-react";
+import {
+  chooseSummaryDetail,
+  containsIndicScript,
   countGeminiApiKeys,
   extractGeminiApiKeys,
   formatSingleSegmentMarkdownLine,
@@ -10,30 +23,28 @@ import {
   initFirebaseClient,
   isAcousticEchoBleed,
   loadDailyUsage,
+  mergeActionItems,
   LocalVoiceLogRepository,
-  FirestoreVoiceLogRepository,
-  mergeSegmentLists,
-  mergeSessionLists,
+  FirestoreCloudBackend,
   recordUsageEvent,
   resetDailyUsage,
+  retimeWords,
   runMeetingAction,
   signInWithEmail,
   signInWithGoogleCredentialTokens,
   signInWithGooglePopup,
   signOutFirebase,
   signUpWithEmail,
+  stabilizeTurnSpeakers,
+  SyncedVoiceLogRepository,
   TranscriptionRouter,
   watchAuthUser,
   type AudioChunkPayload,
   type CloudSyncReport,
   type DailyUsageSnapshot,
-  type DictationProfile,
-  type DictationTimingBreakdown,
   type FirebaseHandles,
   type FirebaseWebConfig,
-  type LiveStreamStatus,
   type LocalProviderKeys,
-  type MeetingTranscriptionMode,
   type PipelinedDictationSession,
   type RecordingMode,
   type RecordingSession,
@@ -44,17 +55,36 @@ import {
   type TranscriptSegment,
   type UserPreferences,
   type VoiceLogRepository,
+  type LiveDictation,
+  type TranscriptionResult,
+  AccountSync,
+  writeFinalTranscript,
+  applySetup,
+  mayUseProject,
+  portableSetup,
+  type User,
 } from "@voicelog/core";
 import {
+  audioFileExtension,
   decodeBase64ToBytes,
+  decodeChunkTo16k,
   decodeCloudAudioChunkToLocal,
   deleteMeetingAudioForSession,
   encodePcm16BytesToMeetingWav,
   listMeetingAudioChunks,
-  prepareAudioChunkForCloud,
   saveMeetingAudioChunk,
-  type StoredMeetingAudioChunk,
 } from "./adapters/meetingAudioStore";
+import { compactAudio } from "./adapters/compactAudio";
+import { callEnded, isQuiet, onQuietCall, quietCall } from "./adapters/quietCalls";
+import { mixCall } from "./adapters/mixCall";
+import { dropFirstVersion, getFirstVersion, keepFirstVersion } from "./adapters/firstVersions";
+import { checkDone, checkLater, checkStarted, editedLines, nextCheckDue, rememberEditedLine } from "./adapters/finalChecks";
+import { useAppUpdate } from "./adapters/useAppUpdate";
+import { fetchLogin, loadRemovedNotes, loadSyncedKeys, rememberRemovedNotes, saveSyncedKeys } from "./adapters/account";
+import { ViewBoundary } from "./components/ViewBoundary";
+import { MeetingPreview } from "./adapters/meetingPreview";
+import { formatShortcutLabel } from "./utils/shortcuts";
+import { MeetingAudioUploader } from "./adapters/audioUploader";
 import { detectDevicePlatform, isTauriDesktop } from "./adapters/platform";
 import {
   loadFirebaseConfig,
@@ -69,7 +99,6 @@ import {
 import {
   applyUiPrefsToDocument,
   loadUiPrefs,
-  resetUiPrefs,
   saveUiPrefs,
   type UiCustomizationPrefs,
 } from "./adapters/uiPrefsStore";
@@ -77,8 +106,9 @@ import { publishAudioLevels } from "./adapters/audioLevelsBus";
 import { desktopBridge } from "./adapters/desktopBridge";
 import {
   mobileBridge,
-  type MobileAudioDeviceStatus,
+  type NativeCompletedChunkResult,
   type MobileMicRoutingMode,
+  type PhoneDictation,
 } from "./adapters/mobileBridge";
 import {
   deleteWebChunk,
@@ -89,8 +119,7 @@ import {
 } from "./adapters/indexedDbQueue";
 import { WebContinuousRecorder, WebDictationRecorder, WebLivePcmStreamer } from "./adapters/webRecorder";
 import { SidebarRail, type ActiveNavTab } from "./components/SidebarRail";
-import { TransportDock } from "./components/TransportDock";
-import { HomeView, type HomeQueueProgress } from "./components/HomeView";
+import { HomeView } from "./components/HomeView";
 import { TimelineView } from "./components/TimelineView";
 import { QAChatView } from "./components/QAChatView";
 import { DictationsView } from "./components/DictationsView";
@@ -138,6 +167,17 @@ function humanizeTranscriptionError(raw: string): string {
   return raw.slice(0, 140);
 }
 
+interface QueueProgress {
+  totalRemaining: number;
+  completedInBatch: number;
+  totalInBatch: number;
+  etaSec: number;
+  stageText: string;
+}
+
+/** A summary with the right names is worth a short wait, but not a long one. */
+const SUMMARY_WAITS_MS = 240_000;
+
 export function App() {
   const isDesktop = useMemo(() => isTauriDesktop(), []);
   const isMobileNative = useMemo(() => mobileBridge.isAvailable(), []);
@@ -152,6 +192,8 @@ export function App() {
   const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTabId>("providers");
   const [cmdPaletteOpen, setCmdPaletteOpen] = useState(false);
   const [uiPrefs, setUiPrefs] = useState<UiCustomizationPrefs>(() => loadUiPrefs());
+  const [micProblem, setMicProblem] = useState<"" | "busy" | "muted">("");
+  const [isDataReady, setIsDataReady] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [showOnboarding, setShowOnboarding] = useState<boolean>(() => {
     const initialKeys = loadProviderKeys();
@@ -173,7 +215,6 @@ export function App() {
 
   // Search & filter
   const [searchQuery, setSearchQuery] = useState("");
-  const [modeFilter, setModeFilter] = useState<"all" | RecordingMode>("all");
 
   // Local configuration & daily free-tier quota telemetry
   const [keys, setKeys] = useState<LocalProviderKeys>(() => loadProviderKeys());
@@ -191,16 +232,49 @@ export function App() {
   const [cloudSyncStatus, setCloudSyncStatus] = useState<"idle" | "syncing" | "synced" | "error">("idle");
   const [cloudSyncError, setCloudSyncError] = useState<string | null>(null);
   const [cloudLastSyncedAt, setCloudLastSyncedAt] = useState<number | undefined>(undefined);
-  const [cloudSessionCount, setCloudSessionCount] = useState<number | undefined>(undefined);
 
   // Storage repository
   const localRepo = useMemo(() => new LocalVoiceLogRepository(), []);
+  const [audioUpload, setAudioUpload] = useState<{ pending: number; error: string | null }>({
+    pending: 0,
+    error: null,
+  });
   const repo: VoiceLogRepository = useMemo(() => {
     if (fbHandles && fbUid) {
-      return new FirestoreVoiceLogRepository(fbHandles.db, fbUid);
+      return new SyncedVoiceLogRepository(localRepo, new FirestoreCloudBackend(fbHandles.db, fbUid), {
+        uid: fbUid,
+        isOnline: () => navigator.onLine,
+        onSyncState: (s) => {
+          setCloudSyncStatus(s.status);
+          setCloudSyncError(
+            s.error ? `${s.error} (${s.pending} change${s.pending === 1 ? "" : "s"} waiting on this device)` : null
+          );
+          if (s.status === "synced") setCloudLastSyncedAt(Date.now());
+        },
+        onRemoteSessionDeleted: (id) => {
+          void deleteMeetingAudioForSession(id);
+          if (isTauriDesktop()) desktopBridge.deleteMeetingAudioFiles(id).catch(() => {});
+        },
+      });
     }
     return localRepo;
   }, [fbHandles, fbUid, localRepo]);
+
+  const audioUploader = useMemo(() => new MeetingAudioUploader(setAudioUpload), []);
+  useEffect(() => {
+    if (!(repo instanceof SyncedVoiceLogRepository)) return;
+    repo.open();
+    audioUploader.setRepository(repo);
+    return () => {
+      audioUploader.setRepository(null);
+      repo.close();
+    };
+  }, [repo, audioUploader]);
+
+  // Ask the browser not to clear saved meetings when the disk gets low.
+  useEffect(() => {
+    navigator.storage?.persist?.().catch(() => {});
+  }, []);
 
   // Domain state
   const [sessions, setSessions] = useState<RecordingSession[]>([]);
@@ -214,19 +288,16 @@ export function App() {
   const [pausedSessionId, setPausedSessionId] = useState<string | null>(null);
   const [isDictating, setIsDictating] = useState(false);
   const isDictatingRef = useRef(false);
-  const handsFreeRef = useRef(false);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [recordStartedAt, setRecordStartedAt] = useState<number | null>(null);
   const accumulatedElapsedSecRef = useRef<number>(0);
   const [elapsedSec, setElapsedSec] = useState(0);
   const [macNeedsAccessibility, setMacNeedsAccessibility] = useState(false);
-  const [shortcutWarning, setShortcutWarning] = useState<string | null>(null);
   const dictationStartPromiseRef = useRef<Promise<void> | null>(null);
   const [isOnline, setIsOnline] = useState(() =>
     typeof navigator !== "undefined" ? navigator.onLine : true
   );
   const [pendingChunks, setPendingChunks] = useState(0);
-  const [isSyncingQueue, setIsSyncingQueue] = useState(false);
   const [isSummarizingId, setIsSummarizingId] = useState<string | null>(null);
   const [summarizingMode, setSummarizingMode] = useState<SummaryDetailLevel | null>(null);
   const [transcribeStepLabel, setTranscribeStepLabel] = useState<string | null>(null);
@@ -236,23 +307,16 @@ export function App() {
   >("idle");
   const [dictationBannerText, setDictationBannerText] = useState<string>("");
   const [lastDictatedText, setLastDictatedText] = useState<string>("");
-  const [dictationCopied, setDictationCopied] = useState(false);
   const dictationBannerTimerRef = useRef<number | null>(null);
   const lastFocusSyncMsRef = useRef<number>(0);
   const healedStaleSessionsRef = useRef<boolean>(false);
   const [liveDictationPreview, setLiveDictationPreview] = useState("");
-  const [lastDictationTiming, setLastDictationTiming] = useState<DictationTimingBreakdown | null>(
-    null
-  );
   const [detectedMeetingApp, setDetectedMeetingApp] = useState<string | null>(null);
   const [mobileMicMode, setMobileMicMode] =
     useState<MobileMicRoutingMode>("auto_bluetooth_and_room");
-  const [mobileAudioStatus, setMobileAudioStatus] = useState<MobileAudioDeviceStatus | null>(null);
   const [mobileSpeakerphoneOn, setMobileSpeakerphoneOn] = useState(false);
   const [pendingBySession, setPendingBySession] = useState<Record<string, number>>({});
-  const [queueProgress, setQueueProgress] = useState<HomeQueueProgress | null>(null);
-  const [activeRecordingLiveStream, setActiveRecordingLiveStream] = useState(false);
-  const [liveStreamStatus, setLiveStreamStatus] = useState<LiveStreamStatus>("idle");
+  const [queueProgress, setQueueProgress] = useState<QueueProgress | null>(null);
   const [liveInterimText, setLiveInterimText] = useState("");
 
   // Stable refs
@@ -278,6 +342,10 @@ export function App() {
   const webRecorderRef = useRef<WebContinuousRecorder | null>(null);
   const webLiveStreamerRef = useRef<WebLivePcmStreamer | null>(null);
   const webDictationRef = useRef<WebDictationRecorder | null>(null);
+  const meetingPreviewRef = useRef<MeetingPreview | null>(null);
+  /** Set while talking into a note: the text goes there instead of to the cursor. */
+  const dictationInsertRef = useRef<((text: string) => void) | null>(null);
+  const liveDictationRef = useRef<LiveDictation | null>(null);
   const dictationSessionRef = useRef<PipelinedDictationSession | null>(null);
   const liveSessionsRef = useRef<Partial<Record<SpeakerChannel, GeminiTranscribeLiveSession>>>({});
   const liveUnlistenRef = useRef<(() => void) | null>(null);
@@ -348,32 +416,19 @@ export function App() {
     }, 3400);
   }, []);
 
-  // Subscribe to storage repository + maintain fast, non-destructive Dual Local + Cloud mirror
+  // The repository is local-first in both modes, so what it emits is already the full picture.
   useEffect(() => {
-    const unsub = repo.subscribe(
+    return repo.subscribe(
       ({ sessions: nextSessions, segments: nextSegments }) => {
-        if (repo.mode === "firebase") {
-          void (async () => {
-            const [localSess, localSegs] = await Promise.all([
-              localRepo.listSessions(),
-              localRepo.listAllSegments(),
-            ]);
-            const mergedSess = mergeSessionLists(localSess, nextSessions);
-            const mergedSegs = mergeSegmentLists(localSegs, nextSegments);
-            setSessions(mergedSess);
-            setSegments(mergedSegs);
-            setSelectedSessionId((curr) => {
-              if (curr && mergedSess.some((s) => s.id === curr)) return curr;
-              return mergedSess[0]?.id ?? null;
-            });
-            // Single-pass local cache mirror (zero O(n^2) per-segment stringify thrashing)
-            await localRepo.mergeFromCloud(nextSessions, nextSegments);
-          })();
-          return;
-        }
-
+        // Updated here, not in an effect, so queue workers never read a stale list.
+        sessionsRef.current = nextSessions;
+        segmentsRef.current = nextSegments;
+        meetingPreviewRef.current?.transcriptGrew(
+          nextSegments.filter((seg) => seg.sessionId === activeSessionIdRef.current)
+        );
         setSessions(nextSessions);
         setSegments(nextSegments);
+        setIsDataReady(true);
         setSelectedSessionId((curr) => {
           if (curr && nextSessions.some((s) => s.id === curr)) return curr;
           return nextSessions[0]?.id ?? null;
@@ -383,85 +438,73 @@ export function App() {
         const msg = err?.message || String(err);
         setCloudSyncStatus("error");
         setCloudSyncError(msg);
-        showToast(`Cloud sync error: ${msg}`);
+        showToast(`Storage problem: ${msg}`);
       }
     );
-    return unsub;
-  }, [repo, localRepo, showToast]);
+  }, [repo, showToast]);
 
-  const uploadLocalAudioChunkToCloud = useCallback(
-    async (chunk: Omit<StoredMeetingAudioChunk, "createdAt"> & { createdAt?: number }) => {
-      const activeRepo = repoRef.current;
-      if (activeRepo.mode !== "firebase" || !activeRepo.upsertAudioChunk) return;
-      if (typeof navigator !== "undefined" && !navigator.onLine) return;
-      try {
-        const docs = prepareAudioChunkForCloud(chunk);
-        for (const docItem of docs) {
-          await activeRepo.upsertAudioChunk(docItem);
-        }
-      } catch {
-        // Non-fatal: local IndexedDB copy stays safe and retries on next sync
-      }
+  /** Applies a change to the newest saved copy, so slow work never overwrites newer edits. */
+  const patchSession = useCallback(
+    async (
+      sessionId: string,
+      patch: (latest: RecordingSession) => Partial<RecordingSession>,
+      fallback?: RecordingSession
+    ): Promise<RecordingSession | null> => {
+      const latest = localRepo.getSession(sessionId) ?? fallback;
+      if (!latest) return null;
+      const next = { ...latest, ...patch(latest), updatedAt: Date.now() };
+      await repoRef.current.upsertSession(next);
+      return next;
     },
-    []
+    [localRepo]
+  );
+
+  const deletedSessionsRef = useRef<Set<string>>(new Set());
+  const deleteSessionEverywhere = useCallback(
+    async (sessionId: string): Promise<boolean> => {
+      if (isRecordingRef.current && activeSessionIdRef.current === sessionId) {
+        showToast("Stop the recording first, then delete this meeting.");
+        return false;
+      }
+      void dropFirstVersion(sessionId).catch(() => {});
+      deletedSessionsRef.current.add(sessionId);
+      // Drop audio still waiting to be transcribed, or it would bring the meeting back.
+      const pending = isDesktop
+        ? await desktopBridge.listPendingChunks().catch(() => [])
+        : isMobileNative
+          ? await mobileBridge.listPendingChunks().catch(() => [])
+          : await listPendingWebChunks().catch(() => []);
+      for (const p of pending.filter((c) => c.sessionId === sessionId)) {
+        if (isDesktop) await desktopBridge.completeChunk(p.id, true).catch(() => {});
+        else if (isMobileNative) await mobileBridge.completeChunk(p.id, true).catch(() => {});
+        else await deleteWebChunk(p.id).catch(() => {});
+      }
+      await repoRef.current.deleteSession(sessionId);
+      await deleteMeetingAudioForSession(sessionId);
+      if (isDesktop) await desktopBridge.deleteMeetingAudioFiles(sessionId).catch(() => {});
+      showToast("Meeting deleted.");
+      return true;
+    },
+    [isDesktop, isMobileNative, showToast]
   );
 
   const ensureSessionAudioFromCloud = useCallback(async (sessionId: string): Promise<number> => {
     const activeRepo = repoRef.current;
     if (activeRepo.mode !== "firebase" || !activeRepo.listSessionAudioChunks) return 0;
-    try {
-      const cloudDocs = await activeRepo.listSessionAudioChunks(sessionId);
-      if (cloudDocs.length === 0) return 0;
-      const existingLocal = await listMeetingAudioChunks(sessionId);
-      const localIds = new Set(existingLocal.map((c) => c.id));
-      let saved = 0;
-      for (const docItem of cloudDocs) {
-        if (localIds.has(docItem.id)) continue;
-        const localChunk = decodeCloudAudioChunkToLocal(docItem);
-        await saveMeetingAudioChunk(localChunk);
-        saved += 1;
-      }
-      return saved > 0 ? saved : cloudDocs.length;
-    } catch {
-      return 0;
+    const cloudDocs = await activeRepo.listSessionAudioChunks(sessionId);
+    if (cloudDocs.length === 0) return 0;
+    const localIds = new Set((await listMeetingAudioChunks(sessionId)).map((c) => c.id));
+    for (const docItem of cloudDocs) {
+      // Large chunks are stored in the cloud as `<id>-p0`, `<id>-p1`; skip parts we hold whole.
+      if (localIds.has(docItem.id) || localIds.has(docItem.id.replace(/-p\d+$/, ""))) continue;
+      await saveMeetingAudioChunk(decodeCloudAudioChunkToLocal(docItem), "uploaded");
     }
-  }, []);
-
-  const syncRecentLocalAudioToCloud = useCallback(async (sessionsList: RecordingSession[]) => {
-    const activeRepo = repoRef.current;
-    if (activeRepo.mode !== "firebase" || !activeRepo.upsertAudioChunk || !activeRepo.listSessionAudioChunks) {
-      return;
-    }
-    if (typeof navigator !== "undefined" && !navigator.onLine) return;
-    // Sync audio for up to 5 most recent meetings so phone <-> laptop audio playback stays matched
-    const recentMeetings = sessionsList.filter((s) => s.mode !== "dictation").slice(0, 5);
-    for (const sess of recentMeetings) {
-      try {
-        const localChunks = await listMeetingAudioChunks(sess.id);
-        if (localChunks.length === 0) continue;
-        const cloudChunks = await activeRepo.listSessionAudioChunks(sess.id).catch(() => []);
-        const cloudIds = new Set(cloudChunks.map((c) => c.id));
-        let uploadedAny = false;
-        for (const ch of localChunks) {
-          const prepared = prepareAudioChunkForCloud(ch);
-          for (const d of prepared) {
-            if (cloudIds.has(d.id)) continue;
-            await activeRepo.upsertAudioChunk(d);
-            uploadedAny = true;
-          }
-        }
-        if (uploadedAny && !sess.audioStored) {
-          await activeRepo.upsertSession({ ...sess, audioStored: true, updatedAt: Date.now() }).catch(() => {});
-        }
-      } catch {
-        // Non-fatal
-      }
-    }
+    return cloudDocs.length;
   }, []);
 
   const syncLocalAndCloud = useCallback(
     async (silent = false): Promise<CloudSyncReport> => {
-      if (!(repo instanceof FirestoreVoiceLogRepository) || !fbUid) {
+      if (!(repo instanceof SyncedVoiceLogRepository)) {
         return {
           uploadedSessions: 0,
           uploadedSegments: 0,
@@ -472,31 +515,16 @@ export function App() {
       setCloudSyncStatus("syncing");
       setCloudSyncError(null);
       try {
-        const [localSessions, localSegments] = await Promise.all([
-          localRepo.listSessions(),
-          localRepo.listAllSegments(),
-        ]);
-        const report = await repo.syncFromLocal(localSessions, localSegments);
-        const [cloudSessions, cloudSegments] = await Promise.all([
-          repo.listSessions(),
-          repo.listAllSegments(),
-        ]);
-        await localRepo.mergeFromCloud(cloudSessions, cloudSegments);
-        const mergedSessions = mergeSessionLists(localSessions, cloudSessions);
-        const mergedSegments = mergeSegmentLists(localSegments, cloudSegments);
-        setSessions(mergedSessions);
-        setSegments(mergedSegments);
-        setCloudSessionCount(cloudSessions.length);
+        const report = await repo.sync({ full: !silent });
         setCloudLastSyncedAt(Date.now());
         setCloudSyncStatus("synced");
-        // Upload any missing local meeting audio chunks in background so audio plays on PC & phone
-        void syncRecentLocalAudioToCloud(mergedSessions);
-        if (!silent && (report.uploadedSessions > 0 || report.uploadedSegments > 0)) {
+        audioUploader.kick(!silent);
+        if (!silent) {
           showToast(
-            `Synced ${report.uploadedSessions} meeting(s) & notes across your devices.`
+            report.uploadedSessions > 0 || report.uploadedSegments > 0
+              ? `Synced ${report.uploadedSessions} meeting(s) & notes across your devices.`
+              : `All ${report.cloudSessionCount} meetings are synced.`
           );
-        } else if (!silent) {
-          showToast(`All ${cloudSessions.length} meetings are synced.`);
         }
         return report;
       } catch (err) {
@@ -507,32 +535,132 @@ export function App() {
         throw err;
       }
     },
-    [repo, fbUid, localRepo, syncRecentLocalAudioToCloud, showToast]
+    [repo, audioUploader, showToast]
   );
 
+  /** Signs in with Google. Without a Firebase of the user's own, the built-in sign-in is used. */
   const performGoogleSignIn = useCallback(async () => {
-    if (!fbHandles || !firebaseConfig) {
-      throw new Error("Connect your Firebase project config first before signing in.");
+    const builtIn = !firebaseConfig;
+    const login = builtIn ? await fetchLogin() : null;
+    const config = firebaseConfig ?? login!.config;
+    const handles = fbHandles ?? initFirebaseClient(config);
+    if (builtIn) {
+      saveFirebaseConfig(config);
+      setFirebaseConfig(config);
     }
-    if (isDesktop) {
-      const tokens = await desktopBridge.startGoogleAuthLoopback(firebaseConfig);
-      await signInWithGoogleCredentialTokens(fbHandles.auth, tokens);
-      return;
+    let user: User;
+    try {
+      user = isDesktop
+        ? await signInWithGoogleCredentialTokens(handles.auth, await desktopBridge.startGoogleAuthLoopback(config))
+        : isMobileNative
+          ? await signInWithGoogleCredentialTokens(handles.auth, await mobileBridge.signInWithGoogleViaBrowser(config))
+          : await signInWithGooglePopup(handles.auth);
+    } catch (err) {
+      const code = (err as { code?: string }).code ?? "";
+      if (/popup-closed|cancelled-popup/.test(code)) throw new Error("Sign-in was closed before it finished.");
+      throw err;
     }
-    if (isMobileNative) {
-      const tokens = await mobileBridge.signInWithGoogleViaBrowser(firebaseConfig);
-      await signInWithGoogleCredentialTokens(fbHandles.auth, tokens);
-      return;
+    // Being offline here is fine: the account loads later
+    const allowed = await mayUseProject(handles.db, user.uid).catch(() => true);
+    if (!allowed) {
+      await signOutFirebase(handles.auth);
+      if (builtIn) {
+        saveFirebaseConfig(null);
+        setFirebaseConfig(null);
+      }
+      throw new Error(
+        login?.inviteOnly
+          ? "Sign-in is by invitation for now. Fennec works without an account too."
+          : "This account cannot use the connected Firebase."
+      );
     }
-    await signInWithGooglePopup(fbHandles.auth);
   }, [fbHandles, firebaseConfig, isDesktop, isMobileNative]);
+
+  // API keys, notes and setup live in the account, so a new device has them after signing in
+  const accountSyncRef = useRef<AccountSync | null>(null);
+  const [accountLoaded, setAccountLoaded] = useState(false);
+  const [keysInAccount, setKeysInAccount] = useState<boolean | undefined>(undefined);
+  const [accountProblem, setAccountProblem] = useState<string | null>(null);
+  const notesRef = useRef(scratchpadNotes);
+  const showOnboardingRef = useRef(showOnboarding);
+  showOnboardingRef.current = showOnboarding;
+
+  const changeNotes = useCallback((next: ScratchpadNote[]) => {
+    rememberRemovedNotes(notesRef.current, next);
+    notesRef.current = next;
+    setScratchpadNotes(next);
+    saveScratchpadNotes(next);
+  }, []);
+
+  useEffect(() => {
+    setAccountLoaded(false);
+    setKeysInAccount(undefined);
+    setAccountProblem(null);
+    if (!fbHandles || !fbUid) return;
+    const sync = new AccountSync(
+      fbHandles.db,
+      fbUid,
+      {
+        getKeys: () => keysRef.current,
+        setKeys: (k) => {
+          const next = { ...keysRef.current, geminiApiKey: k.geminiApiKey, groqApiKey: k.groqApiKey };
+          keysRef.current = next;
+          setKeys(next);
+          saveProviderKeys(next);
+        },
+        getSyncedKeys: loadSyncedKeys,
+        setSyncedKeys: saveSyncedKeys,
+        getNotes: () => notesRef.current,
+        setNotes: (notes) => {
+          notesRef.current = notes;
+          setScratchpadNotes(notes);
+          saveScratchpadNotes(notes);
+        },
+        getRemovedNotes: loadRemovedNotes,
+        getSetup: () => portableSetup(prefsRef.current),
+        offerSetup: (saved) => {
+          // Only a fresh install takes over the saved setup. Devices in use keep their own settings.
+          if (!showOnboardingRef.current) return;
+          const next = applySetup(prefsRef.current, saved);
+          prefsRef.current = next;
+          setPreferences(next);
+          saveUserPreferences(next);
+        },
+      },
+      setKeysInAccount,
+      setAccountProblem
+    );
+    accountSyncRef.current = sync;
+    let current = true;
+    void sync.ready().then(() => current && setAccountLoaded(true));
+    return () => {
+      current = false;
+      accountSyncRef.current = null;
+      sync.stop();
+    };
+  }, [fbHandles, fbUid]);
+
+  useEffect(() => accountSyncRef.current?.keysChanged(), [keys]);
+  useEffect(() => {
+    const timer = window.setTimeout(() => accountSyncRef.current?.notesChanged(), 1200);
+    return () => window.clearTimeout(timer);
+  }, [scratchpadNotes]);
+  const firstSetupRef = useRef(true);
+  useEffect(() => {
+    if (firstSetupRef.current) {
+      firstSetupRef.current = false;
+      return;
+    }
+    const timer = window.setTimeout(() => accountSyncRef.current?.setupChanged(), 1500);
+    return () => window.clearTimeout(timer);
+  }, [preferences]);
 
   // Auto-reconcile local notes up & cloud notes down whenever signed in (Mac <-> Android <-> Web)
   const syncedUidRef = useRef<string | null>(null);
   useEffect(() => {
     if (repo.mode !== "firebase" || !fbUid || syncedUidRef.current === fbUid) return;
     syncedUidRef.current = fbUid;
-    syncLocalAndCloud(false).catch(() => {
+    syncLocalAndCloud(true).catch(() => {
       // Offline or rules error is surfaced cleanly via cloudSyncError
     });
   }, [repo, fbUid, syncLocalAndCloud]);
@@ -808,79 +936,121 @@ export function App() {
     };
   }, [isMobileNative, keys, preferences, firebaseConfig, fbHandles, fbUid]);
 
+  /** Relabels turns with the meeting's known speakers. Null if this audio could not be decoded. */
+  const stabilizeSpeakers = useCallback(
+    async <T extends { speakerLabel: string; startOffsetSec: number; endOffsetSec: number }>(
+      sessionId: string,
+      audioBytes: Uint8Array,
+      chunkStartOffsetSec: number,
+      turns: T[]
+    ): Promise<T[] | null> => {
+      const pcm16k = await decodeChunkTo16k({ audioBytes });
+      if (!pcm16k) return null;
+      // No awaits from here on, so two chunks finishing together cannot both claim "Speaker 1".
+      const roster = (
+        sessionRostersRef.current.get(sessionId) ??
+        localRepo.getSession(sessionId)?.speakerRoster ??
+        []
+      ).filter((r) => r.label.trim().toLowerCase() !== "me");
+      const res = stabilizeTurnSpeakers({ turns, pcm16k, chunkStartOffsetSec, roster });
+      sessionRostersRef.current.set(sessionId, res.roster.slice(0, 40));
+      return res.turns;
+    },
+    [localRepo]
+  );
+
   // Ingest any chunks finished natively in the background (while phone screen was off or live!)
+  const ingestingRef = useRef(false);
+  const ingestRetryAtRef = useRef(0);
   const ingestNativeCompletedResults = useCallback(async () => {
-    if (!isMobileNative) return;
-    try {
-      const completedList = await mobileBridge.drainCompletedResults();
-      if (completedList.length === 0) return;
+    if (!isMobileNative || ingestingRef.current || Date.now() < ingestRetryAtRef.current) return;
+    ingestingRef.current = true;
+    const touchedSessions = new Set<string>();
+    /** Stores one finished part. Throws if anything could not be saved, so the phone keeps its copy. */
+    const ingestOne = async (item: NativeCompletedChunkResult) => {
+      if (deletedSessionsRef.current.has(item.sessionId)) return;
+      touchedSessions.add(item.sessionId);
 
-      const touchedSessions = new Set<string>();
-      for (const item of completedList) {
-        touchedSessions.add(item.sessionId);
-
-        // Save compact .m4a audio locally into IndexedDB for instant exact-voice playback
-        if (item.audioBase64 && prefsRef.current.keepMeetingAudio) {
-          try {
-            const bytes = decodeBase64ToBytes(item.audioBase64);
-            if (bytes.byteLength > 0) {
-              const localChunk = {
-                id: item.chunkId,
-                sessionId: item.sessionId,
-                chunkIndex: item.chunkIndex,
-                channel: item.channel,
-                startOffsetSec: Math.max(0, item.startOffsetSec),
-                endOffsetSec: Math.max(item.startOffsetSec, item.endOffsetSec),
-                mimeType: item.mimeType || "audio/mp4",
-                audioBytes: bytes,
-              };
-              await saveMeetingAudioChunk(localChunk);
-              if (!item.cloudUploaded) {
-                void uploadLocalAudioChunkToCloud(localChunk);
-              }
-            }
-          } catch {
-            // non-fatal audio cache error
-          }
-        }
-
-        // Ingest transcribed speaker segments into local cache (and cloud if native ran offline/local-only)
-        let parsedSegs: TranscriptSegment[] = [];
-        try {
-          parsedSegs = JSON.parse(item.segmentsJson) as TranscriptSegment[];
-        } catch {
-          parsedSegs = [];
-        }
-
-        for (const seg of parsedSegs) {
-          if (!seg?.id || !seg?.text?.trim()) continue;
-          await localRepo.upsertSegment(seg).catch(() => {});
-          if (!item.cloudUploaded && repoRef.current.mode === "firebase") {
-            await repoRef.current.upsertSegment(seg).catch(() => {});
-          }
-        }
-
-        const existingSess = sessionsRef.current.find((s) => s.id === item.sessionId);
-        if (existingSess) {
-          const updatedSess: RecordingSession = {
-            ...existingSess,
-            audioStored: existingSess.audioStored || Boolean(item.audioBase64),
-            segmentCount: Math.max(existingSess.segmentCount, existingSess.segmentCount + parsedSegs.length),
-            durationSec: Math.max(existingSess.durationSec, Math.round(item.endOffsetSec)),
-            updatedAt: Date.now(),
+      // Save compact .m4a audio locally into IndexedDB for instant exact-voice playback
+      if (item.audioBase64 && prefsRef.current.keepMeetingAudio) {
+        const bytes = decodeBase64ToBytes(item.audioBase64);
+        if (bytes.byteLength > 0) {
+          const localChunk = {
+            id: item.chunkId,
+            sessionId: item.sessionId,
+            chunkIndex: item.chunkIndex,
+            channel: item.channel,
+            startOffsetSec: Math.max(0, item.startOffsetSec),
+            endOffsetSec: Math.max(item.startOffsetSec, item.endOffsetSec),
+            mimeType: item.mimeType || "audio/mp4",
+            audioBytes: bytes,
           };
-          await localRepo.upsertSession(updatedSess).catch(() => {});
-          if (!item.cloudUploaded && repoRef.current.mode === "firebase") {
-            await repoRef.current.upsertSession(updatedSess).catch(() => {});
-          }
+          await saveMeetingAudioChunk(localChunk, item.cloudUploaded ? "uploaded" : "pending");
+          audioUploader.kick();
         }
       }
+
+      // Ingest transcribed speaker segments into local cache (and cloud if native ran offline/local-only)
+      let parsedSegs: TranscriptSegment[] = [];
+      try {
+        parsedSegs = JSON.parse(item.segmentsJson) as TranscriptSegment[];
+      } catch {
+        parsedSegs = [];
+      }
+
+      parsedSegs = parsedSegs.filter((seg) => seg?.id && seg.text?.trim());
+      const asTranscribed = new Map(parsedSegs.map((seg) => [seg.id, seg]));
+
+      // The background service labels speakers per chunk and may leave other scripts in place,
+      // so apply the same speaker matching and script rules as the rest of the app.
+      if (item.channel !== "me" && item.audioBase64) {
+        const stable = await stabilizeSpeakers(
+          item.sessionId,
+          decodeBase64ToBytes(item.audioBase64),
+          item.startOffsetSec,
+          parsedSegs.map((seg) => ({ ...seg, speakerLabel: seg.speakerLabel ?? "Speaker 1" }))
+        ).catch(() => null);
+        if (stable) parsedSegs = stable;
+      }
+      if (parsedSegs.some((seg) => containsIndicScript(seg.text))) {
+        const texts = await routerRef.current.enforceScriptModeForLines(parsedSegs.map((seg) => seg.text));
+        parsedSegs = parsedSegs.map((seg, i) =>
+          texts[i] === seg.text ? seg : { ...seg, text: texts[i], words: retimeWords(seg.words, texts[i]) }
+        );
+      }
+
+      for (const seg of parsedSegs) {
+        const before = asTranscribed.get(seg.id);
+        const changed = before?.text !== seg.text || before?.speakerLabel !== seg.speakerLabel;
+        if (item.cloudUploaded && !changed) await localRepo.mergeFromCloud([], [seg]);
+        else await repoRef.current.upsertSegment(seg);
+      }
+
+      await patchSession(item.sessionId, (latest) => ({
+        audioStored: latest.audioStored || Boolean(item.audioBase64),
+        segmentCount: segmentsRef.current.filter((x) => x.sessionId === item.sessionId).length,
+        durationSec: Math.max(latest.durationSec, Math.round(item.endOffsetSec)),
+        speakerRoster: sessionRostersRef.current.get(item.sessionId) ?? latest.speakerRoster,
+      }));
+    };
+
+    try {
+      for (;;) {
+        const batch = await mobileBridge.listCompletedResults();
+        if (batch.length === 0) break;
+        for (const item of batch) {
+          await ingestOne(item);
+          await mobileBridge.ackCompletedResult(item.chunkId);
+        }
+      }
+      if (touchedSessions.size === 0 && autoSummarizeQueueRef.current.size === 0) return;
 
       await refreshPendingCount();
 
       // Auto-summarize completed meetings once native background sync finishes their last chunk
       const remaining = await mobileBridge.listPendingChunks().catch(() => []);
-      const pendingSet = new Set(remaining.map((r) => r.sessionId));
+      // A part that keeps failing must not hold back the summary of everything else
+      const pendingSet = new Set(remaining.filter((r) => r.retryCount < 6).map((r) => r.sessionId));
       for (const sid of Array.from(autoSummarizeQueueRef.current)) {
         if (pendingSet.has(sid)) continue;
         autoSummarizeQueueRef.current.delete(sid);
@@ -893,16 +1063,23 @@ export function App() {
         const shouldRefresh = forceRefreshSummaryRef.current.has(sid);
         if (sess && segs.length > 0 && (!sess.summary || shouldRefresh)) {
           forceRefreshSummaryRef.current.delete(sid);
-          summarizeRef.current(sess, segs, "quick").catch(() => {});
+          void finishMeetingRef.current(sess, segs);
         }
       }
       if (touchedSessions.size > 0 && repoRef.current.mode === "firebase") {
         syncLocalAndCloud(true).catch(() => {});
       }
-    } catch {
-      // non-fatal
+    } catch (err) {
+      // Nothing is lost: unconfirmed parts stay on the phone and are read again
+      ingestRetryAtRef.current = Date.now() + 60_000;
+      showToast(`Could not save a meeting part yet, trying again soon: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      ingestingRef.current = false;
     }
-  }, [isMobileNative, localRepo, refreshPendingCount, uploadLocalAudioChunkToCloud, syncLocalAndCloud]);
+  }, [isMobileNative, localRepo, refreshPendingCount, audioUploader, patchSession, stabilizeSpeakers, syncLocalAndCloud, showToast]);
+
+  /** Chunks that failed recently wait longer each time, so one bad file never blocks the rest. */
+  const chunkBackoffRef = useRef<Map<string, { fails: number; nextAt: number }>>(new Map());
 
   const flushOfflineQueue = useCallback(async () => {
     // On Android Native with Gemini keys configured, let our screen-off native 2-parallel-key
@@ -913,12 +1090,10 @@ export function App() {
       await refreshPendingCount();
       if (st.nativeActive) {
         if (st.pendingCount > 0) {
-          setIsSyncingQueue(true);
           setTranscribeStepLabel(
             `Finishing ${st.pendingCount} part${st.pendingCount === 1 ? "" : "s"} in background (2 parallel keys)…`
           );
         } else {
-          setIsSyncingQueue(false);
           setTranscribeStepLabel(null);
         }
         return;
@@ -943,7 +1118,6 @@ export function App() {
 
     isFlushingRef.current = true;
     rerunFlushRef.current = false;
-    setIsSyncingQueue(true);
 
     try {
       const pending = isDesktop
@@ -963,7 +1137,9 @@ export function App() {
       // Prioritize the currently opened / active meeting FIRST, then newest meetings first,
       // keeping chunks in chronological order within each meeting!
       const focusedSid = selectedSessionIdRef.current ?? activeSessionId;
-      const prioritizedPending = [...pending].sort((a, b) => {
+      const nowMs = Date.now();
+      const due = pending.filter((p) => (chunkBackoffRef.current.get(p.id)?.nextAt ?? 0) <= nowMs);
+      const prioritizedPending = due.sort((a, b) => {
         const aFocus = a.sessionId === focusedSid || a.sessionId === activeSessionId ? 1 : 0;
         const bFocus = b.sessionId === focusedSid || b.sessionId === activeSessionId ? 1 : 0;
         if (aFocus !== bFocus) return bFocus - aFocus;
@@ -1012,40 +1188,47 @@ export function App() {
       const processChunkItem = async (item: (typeof pending)[number]): Promise<boolean> => {
         if (typeof navigator !== "undefined" && !navigator.onLine) return false;
 
+        const failItem = async (err: unknown): Promise<false> => {
+          const message = err instanceof Error ? err.message : String(err);
+          const fails = (chunkBackoffRef.current.get(item.id)?.fails ?? 0) + 1;
+          chunkBackoffRef.current.set(item.id, {
+            fails,
+            nextAt: Date.now() + Math.min(300_000, 4_000 * 2 ** Math.min(7, fails - 1)),
+          });
+          setTranscribeError(humanizeTranscriptionError(message));
+          if (isDesktop) await desktopBridge.failChunk(item.id, message).catch(() => {});
+          else if (isMobileNative) await mobileBridge.failChunk(item.id, message).catch(() => {});
+          else await updateWebChunkStatus(item.id, "failed", message).catch(() => {});
+          return false;
+        };
+
         let payload: AudioChunkPayload | null = null;
-        if (isDesktop) {
-          const bytes = await desktopBridge.readChunkAudioBytes(item.id);
-          payload = {
-            id: item.id,
-            sessionId: item.sessionId,
-            chunkIndex: item.chunkIndex,
-            speaker: item.speaker,
-            recordedAt: item.recordedAt,
-            startOffsetSec: item.startOffsetSec,
-            endOffsetSec: item.endOffsetSec,
-            mimeType: item.mimeType,
-            audioBytes: bytes,
-          };
-        } else if (isMobileNative) {
-          const bytes = await mobileBridge.readChunkAudioBytes(item.id);
-          payload = {
-            id: item.id,
-            sessionId: item.sessionId,
-            chunkIndex: item.chunkIndex,
-            speaker: item.speaker,
-            recordedAt: item.recordedAt,
-            startOffsetSec: item.startOffsetSec,
-            endOffsetSec: item.endOffsetSec,
-            mimeType: item.mimeType,
-            audioBytes: bytes,
-          };
-        } else {
-          await updateWebChunkStatus(item.id, "transcribing");
-          payload = await readWebChunkPayload(item.id);
+        try {
+          if (isDesktop || isMobileNative) {
+            const bridge = isDesktop ? desktopBridge : mobileBridge;
+            payload = {
+              id: item.id,
+              sessionId: item.sessionId,
+              chunkIndex: item.chunkIndex,
+              speaker: item.speaker,
+              recordedAt: item.recordedAt,
+              startOffsetSec: item.startOffsetSec,
+              endOffsetSec: item.endOffsetSec,
+              mimeType: item.mimeType,
+              audioBytes: await bridge.readChunkAudioBytes(item.id),
+            };
+          } else {
+            await updateWebChunkStatus(item.id, "transcribing");
+            payload = await readWebChunkPayload(item.id);
+          }
+        } catch (err) {
+          return failItem(err);
         }
 
-        if (!payload) {
-          if (!isDesktop && !isMobileNative) await deleteWebChunk(item.id);
+        if (!payload || deletedSessionsRef.current.has(item.sessionId)) {
+          if (isDesktop) await desktopBridge.completeChunk(item.id, true).catch(() => {});
+          else if (isMobileNative) await mobileBridge.completeChunk(item.id, true).catch(() => {});
+          else await deleteWebChunk(item.id).catch(() => {});
           return true;
         }
 
@@ -1071,9 +1254,6 @@ export function App() {
               updatedAt: Date.now(),
             };
             await repoRef.current.upsertSession(parent);
-            if (repoRef.current.mode === "firebase") {
-              await localRepo.upsertSession(parent).catch(() => {});
-            }
           }
           const isMeetingLike = !parent || parent.mode === "meeting" || parent.mode === "lifelog";
           const chunkDur = Math.max(1, payload.endOffsetSec - payload.startOffsetSec);
@@ -1095,7 +1275,7 @@ export function App() {
             };
             await saveMeetingAudioChunk(localAudioItem);
             storedAudio = true;
-            void uploadLocalAudioChunkToCloud(localAudioItem);
+            audioUploader.kick();
           }
 
           // For Meetings (online dual-channel OR IRL room mic), run accuracy-first diarized transcription
@@ -1121,13 +1301,18 @@ export function App() {
               { speakerRoster: prevRemoteRoster, previousContext: prevCtx }
             );
 
-            if (effectiveSpeaker !== "me" && meetingRes.speakerRoster.length > 0) {
-              const cleanedRoster = meetingRes.speakerRoster.filter(
-                (r) => r.label.trim().toLowerCase() !== "me"
+            if (deletedSessionsRef.current.has(payload.sessionId)) return true;
+
+            // The model numbers speakers from scratch in every chunk, so match voices to the people
+            // already heard in this meeting before anything is saved.
+            if (effectiveSpeaker !== "me" && meetingRes.turns.length > 0) {
+              const stable = await stabilizeSpeakers(
+                payload.sessionId,
+                payload.audioBytes,
+                payload.startOffsetSec,
+                meetingRes.turns
               );
-              if (cleanedRoster.length > 0) {
-                sessionRosters.set(payload.sessionId, cleanedRoster);
-              }
+              if (stable) meetingRes.turns = stable;
             }
 
             const totalTurnWords = meetingRes.turns.reduce(
@@ -1341,7 +1526,8 @@ export function App() {
           if (isDesktop) {
             await desktopBridge.completeChunk(
               item.id,
-              prefsRef.current.autoDeleteAudioAfterTranscribe
+              prefsRef.current.autoDeleteAudioAfterTranscribe,
+              storedAudio
             );
           } else if (isMobileNative) {
             await mobileBridge.completeChunk(
@@ -1351,6 +1537,7 @@ export function App() {
           } else {
             await deleteWebChunk(item.id);
           }
+          chunkBackoffRef.current.delete(item.id);
           batchDone += 1;
           totalChunkLatencyMs += Math.max(800, Date.now() - chunkStartPerf);
           setPendingChunks((prev) => Math.max(0, prev - 1));
@@ -1364,16 +1551,7 @@ export function App() {
           updateLiveProgress();
           return true;
         } catch (err) {
-          const message = err instanceof Error ? err.message : String(err);
-          setTranscribeError(humanizeTranscriptionError(message));
-          if (isDesktop) {
-            await desktopBridge.failChunk(item.id, message).catch(() => {});
-          } else if (isMobileNative) {
-            await mobileBridge.failChunk(item.id, message).catch(() => {});
-          } else {
-            await updateWebChunkStatus(item.id, "failed", message);
-          }
-          return false;
+          return failItem(err);
         }
       };
 
@@ -1415,7 +1593,6 @@ export function App() {
       }
     } finally {
       isFlushingRef.current = false;
-      setIsSyncingQueue(false);
       setTranscribeStepLabel(null);
       await refreshPendingCount();
 
@@ -1433,7 +1610,12 @@ export function App() {
           : isMobileNative
             ? await mobileBridge.listPendingChunks().catch(() => [])
             : await listPendingWebChunks().catch(() => []);
-        const pendingSessIds = new Set(remaining.map((r) => r.sessionId));
+        // A chunk that keeps failing must not hold back the summary of everything else.
+        const pendingSessIds = new Set(
+          remaining
+            .filter((r) => (chunkBackoffRef.current.get(r.id)?.fails ?? 0) < 6)
+            .map((r) => r.sessionId)
+        );
 
         for (const sid of Array.from(autoSummarizeQueueRef.current)) {
           if (pendingSessIds.has(sid)) continue;
@@ -1449,7 +1631,7 @@ export function App() {
           const shouldRefresh = forceRefreshSummaryRef.current.has(sid);
           if (targetSess && fallbackSegs.length > 0 && (!targetSess.summary || shouldRefresh)) {
             forceRefreshSummaryRef.current.delete(sid);
-            summarizeRef.current(targetSess, fallbackSegs, "quick").catch(() => {});
+            void finishMeetingRef.current(targetSess, fallbackSegs);
           }
         }
       }
@@ -1527,6 +1709,20 @@ export function App() {
 
         if (nativeActive || isRecordingRef.current) return;
 
+        // The app may have been closed before a meeting's last parts were written. Pick its summary
+        // up again; the queue below waits until nothing from that meeting is pending.
+        const unsummarized = sessions.filter(
+          (s) =>
+            s.mode === "meeting" &&
+            s.status === "completed" &&
+            s.device === devicePlatform &&
+            !s.summary &&
+            Date.now() - (s.endedAt ?? s.updatedAt) < 24 * 3600 * 1000
+        );
+        if (prefsRef.current.autoSummarizeMeetings) {
+          for (const s of unsummarized) autoSummarizeQueueRef.current.add(s.id);
+        }
+
         const staleRecording = sessions.filter((s) => s.status === "recording");
         for (const s of staleRecording) {
           const segs = segmentsRef.current.filter((seg) => seg.sessionId === s.id);
@@ -1545,23 +1741,20 @@ export function App() {
             updatedAt: Date.now(),
           };
           await repoRef.current.upsertSession(healed).catch(() => {});
-          if (repoRef.current.mode === "firebase") {
-            await localRepo.upsertSession(healed).catch(() => {});
-          }
           if (prefsRef.current.autoSummarizeMeetings && healed.mode === "meeting" && !healed.summary) {
             if (segs.length > 0) {
               autoSummarizeQueueRef.current.add(healed.id);
             }
           }
         }
-        if (staleRecording.length > 0) {
+        if (staleRecording.length > 0 || autoSummarizeQueueRef.current.size > 0) {
           flushOfflineQueue();
         }
       } catch {
         // non-fatal recovery check
       }
     })();
-  }, [sessions, isMobileNative, isDesktop, localRepo, flushOfflineQueue, showToast]);
+  }, [sessions, isMobileNative, isDesktop, devicePlatform, localRepo, flushOfflineQueue, showToast]);
 
   // Persist compact speech WAV chunks locally + cloud during Instant Live Words mode so exact-voice playback ALWAYS works
   const flushLiveAudioChannel = useCallback(
@@ -1580,7 +1773,7 @@ export function App() {
       }
       const wavBytes = encodePcm16BytesToMeetingWav(merged, 16000);
       const cIdx = liveAudioChunkSeqRef.current++;
-      const audioChunk = {
+      const audioChunk = await compactAudio({
         id: `${buf.sessionId}-liveaudio-${channel}-${cIdx}-${Date.now()}`,
         sessionId: buf.sessionId,
         chunkIndex: cIdx,
@@ -1589,19 +1782,30 @@ export function App() {
         endOffsetSec: Math.max(buf.startOffsetSec + 0.5, buf.endOffsetSec),
         mimeType: "audio/wav",
         audioBytes: wavBytes,
-      };
-      await saveMeetingAudioChunk(audioChunk);
-      void uploadLocalAudioChunkToCloud(audioChunk);
+      });
+      try {
+        await saveMeetingAudioChunk(audioChunk);
+        audioUploader.kick();
+        if (isDesktop) {
+          await desktopBridge
+            .keepMeetingAudioFile(
+              buf.sessionId,
+              `${audioChunk.id}.${audioFileExtension(audioChunk.mimeType)}`,
+              audioChunk.audioBytes
+            )
+            .catch(() => {});
+        }
+      } catch (err) {
+        showToast(`Could not save meeting audio: ${err instanceof Error ? err.message : String(err)}`);
+        return;
+      }
       const parent = sessionsRef.current.find((s) => s.id === buf.sessionId);
       if (parent && !parent.audioStored) {
         const updated = { ...parent, audioStored: true, updatedAt: Date.now() };
         await repoRef.current.upsertSession(updated).catch(() => {});
-        if (repoRef.current.mode === "firebase") {
-          await localRepo.upsertSession(updated).catch(() => {});
-        }
       }
     },
-    [localRepo, uploadLocalAudioChunkToCloud]
+    [isDesktop, audioUploader, showToast]
   );
 
   const flushAllLiveAudioBuffers = useCallback(async () => {
@@ -1613,7 +1817,17 @@ export function App() {
     (sessionId: string, channel: SpeakerChannel, pcmBytes: Uint8Array, offsetSec: number, durationSec: number) => {
       if (!prefsRef.current.keepMeetingAudio || pcmBytes.byteLength === 0) return;
       const existing = liveAudioBufRef.current.get(channel);
-      if (!existing || existing.sessionId !== sessionId) {
+      // Live frames pause while nobody speaks or the phone screen is off. Joining audio from before
+      // and after a longer break would save it at the wrong time, so start a new part instead.
+      const gapSec = existing ? offsetSec - existing.endOffsetSec : 0;
+      if (existing && (existing.sessionId !== sessionId || gapSec > 3 || gapSec < -1)) {
+        void flushLiveAudioChannel(channel);
+      } else if (existing && gapSec > 0.05) {
+        const silence = new Uint8Array(Math.round(gapSec * 16000) * 2);
+        existing.parts.push(silence);
+        existing.totalBytes += silence.byteLength;
+      }
+      if (!existing || !liveAudioBufRef.current.has(channel)) {
         liveAudioBufRef.current.set(channel, {
           sessionId,
           parts: [pcmBytes],
@@ -1635,16 +1849,21 @@ export function App() {
   );
 
   // Core capture starter shared by New Recording AND Resume (mid-meeting Pause OR completed meeting!)
+  const isStartingRef = useRef(false);
+  const [isStarting, setIsStarting] = useState(false);
   const beginCaptureForSession = useCallback(
     async (opts: {
       session: RecordingSession;
       initialOffsetSec: number;
       initialChunkIndex: number;
-    }) => {
+    }): Promise<boolean> => {
       const { session, initialOffsetSec, initialChunkIndex } = opts;
       const sessionId = session.id;
       const targetMode = session.mode;
       const captureStartedMs = Date.now();
+      const permissionHint = window.setTimeout(() => {
+        if (isDesktop) showToast("Waiting for the microphone. If macOS asks, click Allow.");
+      }, 2000);
       const baseOffset = Math.max(0, initialOffsetSec);
       const baseChunkIdx = Math.max(0, Math.floor(initialChunkIndex));
 
@@ -1662,6 +1881,8 @@ export function App() {
       }
 
       const tearDownLiveStreams = async () => {
+        meetingPreviewRef.current?.stop();
+        meetingPreviewRef.current = null;
         if (liveAckTimerRef.current) {
           window.clearInterval(liveAckTimerRef.current);
           liveAckTimerRef.current = null;
@@ -1676,8 +1897,6 @@ export function App() {
         await Promise.all(activeList.map((s) => s?.stop().catch(() => {})));
         await flushAllLiveAudioBuffers();
         setLiveInterimText("");
-        setLiveStreamStatus("idle");
-        setActiveRecordingLiveStream(false);
         activeRecordingLiveStreamRef.current = false;
       };
 
@@ -1694,7 +1913,6 @@ export function App() {
           speaker: channel,
           customVocabulary: vocab,
           onStatusChange: (st) => {
-            setLiveStreamStatus(st);
             if (st === "live") {
               setTranscribeError(null);
               setTranscribeStepLabel("Writing words live as you speak");
@@ -1757,9 +1975,6 @@ export function App() {
               createdAt: Date.now(),
             };
             await repoRef.current.upsertSegment(seg);
-            if (repoRef.current.mode === "firebase") {
-              await localRepo.upsertSegment(seg).catch(() => {});
-            }
             const parent = sessionsRef.current.find((s) => s.id === sessionId);
             if (parent) {
               const updatedParent: RecordingSession = {
@@ -1769,9 +1984,6 @@ export function App() {
                 updatedAt: Date.now(),
               };
               await repoRef.current.upsertSession(updatedParent);
-              if (repoRef.current.mode === "firebase") {
-                await localRepo.upsertSession(updatedParent).catch(() => {});
-              }
             }
             setUsage(
               recordUsageEvent({
@@ -1815,9 +2027,6 @@ export function App() {
 
       try {
         await repoRef.current.upsertSession(session);
-        if (repoRef.current.mode === "firebase") {
-          await localRepo.upsertSession(session).catch(() => {});
-        }
         if (isMobileNative) {
           await mobileBridge.registerSessionMeta({
             sessionId: session.id,
@@ -1837,8 +2046,6 @@ export function App() {
           liveAudioBufRef.current.clear();
           liveInterimByChannelRef.current = {};
           setLiveInterimText("");
-          setLiveStreamStatus("connecting");
-          setActiveRecordingLiveStream(true);
           activeRecordingLiveStreamRef.current = true;
 
           if (isDesktop) {
@@ -1892,7 +2099,7 @@ export function App() {
             liveAckTimerRef.current = window.setInterval(() => {
               mobileBridge.ackLiveStream().catch(() => {});
             }, 3000);
-            const status = await mobileBridge.startRecording({
+            await mobileBridge.startRecording({
               sessionId,
               chunkDurationSec: prefsRef.current.chunkDurationSec,
               routingMode: mobileMicModeRef.current,
@@ -1900,7 +2107,6 @@ export function App() {
               initialOffsetSec: baseOffset,
               initialChunkIndex: baseChunkIdx,
             });
-            setMobileAudioStatus(status);
           } else {
             const webLive = createLiveChannel("me");
             liveSessionsRef.current.me = webLive;
@@ -1915,16 +2121,27 @@ export function App() {
             await webLiveStreamerRef.current.start({ initialOffsetSec: baseOffset });
           }
         } else if (isDesktop) {
+          const preview = hasGeminiKeys && onlineNow;
+          if (preview) {
+            meetingPreviewRef.current = new MeetingPreview({
+              apiKey: keysRef.current.geminiApiKey,
+              vocabulary: (prefsRef.current.dictionaryEntries ?? []).map((d) => d.word.trim()).filter(Boolean),
+              scriptMode: prefsRef.current.scriptMode,
+              channels: targetMode === "meeting" ? ["me", "others"] : ["me"],
+              onText: setLiveInterimText,
+            });
+            liveUnlistenRef.current = await desktopBridge.onLivePcmFrame((f) => meetingPreviewRef.current?.push(f));
+          }
           await desktopBridge.startRecording({
             sessionId,
             captureSystemAudio: targetMode === "meeting",
             chunkDurationSec: prefsRef.current.chunkDurationSec,
-            liveStream: false,
+            livePreview: preview,
             initialOffsetSec: baseOffset,
             initialChunkIndex: baseChunkIdx,
           });
         } else if (isMobileNative) {
-          const status = await mobileBridge.startRecording({
+          await mobileBridge.startRecording({
             sessionId,
             chunkDurationSec: prefsRef.current.chunkDurationSec,
             routingMode: mobileMicModeRef.current,
@@ -1932,7 +2149,6 @@ export function App() {
             initialOffsetSec: baseOffset,
             initialChunkIndex: baseChunkIdx,
           });
-          setMobileAudioStatus(status);
         } else {
           if (!webRecorderRef.current) {
             webRecorderRef.current = new WebContinuousRecorder({
@@ -1959,12 +2175,23 @@ export function App() {
         setActiveSessionId(sessionId);
         setIsPaused(false);
         setPausedSessionId(null);
-        setRecordStartedAt(captureStartedMs);
+        // Time spent answering a permission prompt is not recording time
+        setRecordStartedAt(useLiveStream ? captureStartedMs : Date.now());
         setIsRecording(true);
         setActiveTab("timeline");
+        return true;
       } catch (err) {
         await tearDownLiveStreams();
+        // Nothing was recorded, so do not leave a meeting behind that claims to be live
+        if (initialOffsetSec === 0 && initialChunkIndex === 0) {
+          await repoRef.current.deleteSession(sessionId).catch(() => {});
+        } else {
+          await patchSession(sessionId, () => ({ status: "completed", endedAt: Date.now() })).catch(() => {});
+        }
         showToast(`Could not start recording: ${err instanceof Error ? err.message : String(err)}`);
+        return false;
+      } finally {
+        window.clearTimeout(permissionHint);
       }
     },
     [
@@ -1975,6 +2202,7 @@ export function App() {
       refreshPendingCount,
       appendLiveAudioFrame,
       flushAllLiveAudioBuffers,
+      patchSession,
       showToast,
     ]
   );
@@ -1996,6 +2224,12 @@ export function App() {
       showToast(`Stop warning: ${err instanceof Error ? err.message : String(err)}`);
     }
 
+    if (meetingPreviewRef.current) {
+      meetingPreviewRef.current.stop();
+      meetingPreviewRef.current = null;
+      liveUnlistenRef.current?.();
+      liveUnlistenRef.current = null;
+    }
     if (wasLiveStream) {
       if (liveAckTimerRef.current) {
         window.clearInterval(liveAckTimerRef.current);
@@ -2011,8 +2245,6 @@ export function App() {
       await Promise.all(activeSockets.map((s) => s?.stop().catch(() => {})));
       await flushAllLiveAudioBuffers();
       setLiveInterimText("");
-      setLiveStreamStatus("idle");
-      setActiveRecordingLiveStream(false);
       activeRecordingLiveStreamRef.current = false;
     }
     return wasLiveStream;
@@ -2021,7 +2253,7 @@ export function App() {
   // Start a brand-new continuous recording
   const startRecordingSession = useCallback(
     async (targetMode: RecordingMode, titleOverride?: string) => {
-      if (isRecordingRef.current) return;
+      if (isRecordingRef.current || isStartingRef.current) return;
 
       // If another session was paused, finalize it cleanly before starting a brand-new one
       if (isPausedRef.current && pausedSessionIdRef.current) {
@@ -2035,9 +2267,6 @@ export function App() {
             updatedAt: Date.now(),
           };
           await repoRef.current.upsertSession(completedPrev).catch(() => {});
-          if (repoRef.current.mode === "firebase") {
-            await localRepo.upsertSession(completedPrev).catch(() => {});
-          }
         }
         setIsPaused(false);
         setPausedSessionId(null);
@@ -2064,11 +2293,19 @@ export function App() {
         updatedAt: now,
       };
 
-      await beginCaptureForSession({
-        session: newSession,
-        initialOffsetSec: 0,
-        initialChunkIndex: 0,
-      });
+      // Starting can take a few seconds. Pressing Record again meanwhile must not start a second one.
+      isStartingRef.current = true;
+      setIsStarting(true);
+      try {
+        await beginCaptureForSession({
+          session: newSession,
+          initialOffsetSec: 0,
+          initialChunkIndex: 0,
+        });
+      } finally {
+        isStartingRef.current = false;
+        setIsStarting(false);
+      }
     },
     [devicePlatform, localRepo, beginCaptureForSession]
   );
@@ -2094,9 +2331,6 @@ export function App() {
           updatedAt: Date.now(),
         };
         await repoRef.current.upsertSession(pausedUpdate).catch(() => {});
-        if (repoRef.current.mode === "firebase") {
-          await localRepo.upsertSession(pausedUpdate).catch(() => {});
-        }
       }
     }
 
@@ -2139,9 +2373,6 @@ export function App() {
           updatedAt: Date.now(),
         };
         await repoRef.current.upsertSession(completed);
-        if (repoRef.current.mode === "firebase") {
-          await localRepo.upsertSession(completed).catch(() => {});
-        }
         if (isMobileNative) {
           await mobileBridge.registerSessionMeta({
             sessionId: completed.id,
@@ -2181,6 +2412,7 @@ export function App() {
   // Resume EITHER a paused meeting OR any previously completed meeting (Wispr Flow style "Resume" button!)
   const resumeRecordingSession = useCallback(
     async (targetSession?: RecordingSession) => {
+      if (isStartingRef.current) return;
       const sess =
         targetSession ??
         sessionsRef.current.find((s) => s.id === pausedSessionIdRef.current) ??
@@ -2220,12 +2452,19 @@ export function App() {
         updatedAt: Date.now(),
       };
 
-      await beginCaptureForSession({
-        session: reopened,
-        initialOffsetSec: baseOffsetSec,
-        initialChunkIndex: nextChunkIndex,
-      });
-      showToast(`Resumed "${sess.title}"`);
+      isStartingRef.current = true;
+      setIsStarting(true);
+      try {
+        const started = await beginCaptureForSession({
+          session: reopened,
+          initialOffsetSec: baseOffsetSec,
+          initialChunkIndex: nextChunkIndex,
+        });
+        if (started) showToast(`Resumed "${sess.title}"`);
+      } finally {
+        isStartingRef.current = false;
+        setIsStarting(false);
+      }
     },
     [mode, startRecordingSession, stopRecordingSession, beginCaptureForSession, showToast]
   );
@@ -2288,237 +2527,230 @@ export function App() {
     }, ms);
   }, []);
 
-  const startDictationCapture = useCallback(async () => {
+  /** `fromKey`: the voice key already started the microphone and the bar. */
+  const startDictationCapture = useCallback(async (fromKey = false) => {
     if (isDictatingRef.current) return;
     isDictatingRef.current = true;
-    handsFreeRef.current = false;
     if (dictationBannerTimerRef.current) window.clearTimeout(dictationBannerTimerRef.current);
-    setDictationCopied(false);
     setLastDictatedText("");
     setDictationPhase("listening");
-    setDictationBannerText("Listening — speak naturally, release or tap Finish when done");
-    const runStart = async () => {
-      try {
-        setLiveDictationPreview("");
-        dictationSessionRef.current = routerRef.current.createPipelinedDictationSession(
-          (previewText) => {
-            setLiveDictationPreview(previewText);
-            setDictationBannerText(`Listening · "${previewText.slice(-60)}"`);
-            if (isDesktop && !handsFreeRef.current) {
-              const compact =
-                previewText.length > 34 ? `…${previewText.slice(-34)}` : previewText;
-              desktopBridge.updateDictationPill("listening", compact).catch(() => {});
-            }
-          }
-        );
+    setLiveDictationPreview("");
+    setIsDictating(true);
 
-        if (isDesktop) {
-          await desktopBridge.startDictation();
-        } else {
-          if (!webDictationRef.current) {
-            webDictationRef.current = new WebDictationRecorder();
-          }
-          await webDictationRef.current.start();
-        }
-        setIsDictating(true);
-      } catch (err) {
-        isDictatingRef.current = false;
-        handsFreeRef.current = false;
-        dictationSessionRef.current = null;
-        const msg = err instanceof Error ? err.message : String(err);
-        setDictationPhase("error");
-        setDictationBannerText(`Dictation error: ${msg}`);
-        clearDictationBannerLater(6000);
-        showToast(`Dictation failed: ${msg}`);
+    const run = async () => {
+      if (isDesktop) {
+        liveDictationRef.current = routerRef.current.startLiveDictation((text) => {
+          setLiveDictationPreview(text);
+          desktopBridge.setDictationPreview(text).catch(() => {});
+        });
+        if (!fromKey) await desktopBridge.startDictation(true);
+      } else {
+        dictationSessionRef.current = routerRef.current.createPipelinedDictationSession(setLiveDictationPreview);
+        webDictationRef.current ??= new WebDictationRecorder();
+        await webDictationRef.current.start();
       }
     };
-    const p = runStart();
-    dictationStartPromiseRef.current = p;
-    await p;
-    if (dictationStartPromiseRef.current === p) {
-      dictationStartPromiseRef.current = null;
+    const started = run();
+    dictationStartPromiseRef.current = started;
+    try {
+      await started;
+    } catch (err) {
+      isDictatingRef.current = false;
+      setIsDictating(false);
+      liveDictationRef.current?.cancel();
+      liveDictationRef.current = null;
+      dictationSessionRef.current = null;
+      const msg = err instanceof Error ? err.message : String(err);
+      setDictationPhase("error");
+      setDictationBannerText(msg);
+      clearDictationBannerLater(6000);
+      if (isDesktop) desktopBridge.showDictationMessage(msg).catch(() => {});
+      showToast(msg);
+    } finally {
+      if (dictationStartPromiseRef.current === started) dictationStartPromiseRef.current = null;
     }
   }, [isDesktop, clearDictationBannerLater, showToast]);
 
-  const finishDictationCapture = useCallback(async () => {
-    // Wait briefly if user released hotkey while mic hardware was still finishing startup
-    if (dictationStartPromiseRef.current) {
-      await dictationStartPromiseRef.current.catch(() => {});
-    }
-    if (!isDictatingRef.current) return;
-    isDictatingRef.current = false;
-    handsFreeRef.current = false;
-    setIsDictating(false);
-    setDictationPhase("transcribing");
-    setDictationBannerText("Transcribing & polishing your speech…");
-    const activePipe =
-      dictationSessionRef.current ?? routerRef.current.createPipelinedDictationSession();
-    dictationSessionRef.current = null;
-
-    try {
-      let tailBytes: Uint8Array | null = null;
-      let mimeType = "audio/wav";
-      let tailDurationSec = 0;
-      let stopCaptureMs = 0;
-      let activeApp: string | undefined;
-
-      if (isDesktop) {
-        const captured = await desktopBridge.stopDictation();
-        if (captured) {
-          if (captured.base64Wav) {
-            const bin = atob(captured.base64Wav);
-            tailBytes = new Uint8Array(bin.length);
-            for (let i = 0; i < bin.length; i++) tailBytes[i] = bin.charCodeAt(i);
-          }
-          mimeType = captured.mimeType;
-          tailDurationSec = captured.durationSec;
-          stopCaptureMs = captured.stopCaptureMs ?? 0;
-          activeApp = captured.activeApp ?? undefined;
-        }
-      } else {
-        const t0 = Date.now();
-        const captured = await webDictationRef.current?.stop();
-        stopCaptureMs = Date.now() - t0;
-        if (captured) {
-          tailBytes = captured.audioBytes;
-          mimeType = captured.mimeType;
-        }
-      }
-
-      setDictationPhase("polishing");
-      const result = await activePipe.finalize({
-        tailAudioBytes: tailBytes,
-        mimeType,
-        tailDurationSec,
-        stopCaptureMs,
-        activeApp,
-      });
-
-      setLiveDictationPreview("");
-
-      if (result.isSilence || !result.text.trim()) {
-        if (isDesktop) {
-          desktopBridge.updateDictationPill("idle").catch(() => {});
-        }
-        setDictationPhase("error");
-        setDictationBannerText("No speech detected — try speaking closer to the mic.");
-        clearDictationBannerLater(4500);
-        showToast("No speech detected.");
-        return;
-      }
-
+  /** Counts a dictation and adds it to the day's list. */
+  const saveDictation = useCallback(
+    async (d: PhoneDictation) => {
       setUsage(
         recordUsageEvent({
-          provider: result.provider,
-          model:
-            result.provider === "groq"
-              ? keysRef.current.groqModel
-              : keysRef.current.geminiModel,
-          audioSec: Math.max(2, tailDurationSec + (result.timing?.chunksTranscribedWhileSpeaking ?? 0) * 3),
-          words: countWords(result.text),
+          provider: d.provider,
+          model: d.provider === "groq" ? keysRef.current.groqModel : keysRef.current.geminiModel,
+          audioSec: Math.max(2, d.seconds),
+          words: countWords(d.text),
           isDictation: true,
-          usedGroqPolish: result.timing?.polishProvider === "groq_llm",
+          usedGroqPolish: d.polishedByGroq,
           groqPolishModel: keysRef.current.groqPolishModel,
         })
       );
-
-      let injectMs = 0;
-      let showedCopyCard = false;
-      let needsAx = false;
-      if (isDesktop) {
-        const injectRes = await desktopBridge.injectDictatedText(result.text);
-        injectMs = injectRes.injectMs;
-        showedCopyCard = injectRes.noTextbox;
-        needsAx = Boolean(injectRes.needsAccessibility);
-        if (needsAx) setMacNeedsAccessibility(true);
-      } else {
-        const t0 = Date.now();
-        await navigator.clipboard?.writeText(result.text).catch(() => {});
-        injectMs = Date.now() - t0;
-      }
-
-      const finalTiming: DictationTimingBreakdown | null = result.timing
-        ? {
-            ...result.timing,
-            injectMs,
-            totalAfterStopMs: result.timing.totalAfterStopMs + injectMs,
-          }
-        : null;
-      setLastDictationTiming(finalTiming);
-
-      const totalMs = finalTiming?.totalAfterStopMs ?? result.latencyMs;
-      const preChunks = finalTiming?.chunksTranscribedWhileSpeaking ?? 0;
-      setLastDictatedText(result.text);
-      setDictationPhase("done");
-      setDictationBannerText(
-        needsAx
-          ? `Copied to clipboard (${totalMs}ms) — press ⌘V or enable Auto-Paste once`
-          : showedCopyCard
-            ? `Copied to clipboard (${totalMs}ms · click a textbox to paste)`
-            : `${isDesktop ? "Inserted at cursor" : "Copied to clipboard"} · ${totalMs}ms`
-      );
-      clearDictationBannerLater(9000);
-      showToast(
-        needsAx
-          ? `Copied · ${totalMs}ms (enable Accessibility once for auto-paste)`
-          : showedCopyCard
-            ? `Ready to copy · ${totalMs}ms (no textbox focused)`
-            : `${isDesktop ? "Inserted" : "Copied"} · ${totalMs}ms${
-                preChunks > 0 ? ` (${preChunks} pre-chunked)` : ""
-              }`
-      );
-
-      const dictSessionId = `dict-${todayDateString()}`;
-      const existingDictSession = sessionsRef.current.find((s) => s.id === dictSessionId);
-      const existingDictSegCount = segmentsRef.current.filter(
-        (s) => s.sessionId === dictSessionId
-      ).length;
-
-      if (!existingDictSession) {
+      const day = todayDateString(d.at);
+      const sessionId = `dict-${day}`;
+      const earlier = segmentsRef.current.filter((s) => s.sessionId === sessionId).length;
+      if (!localRepo.getSession(sessionId)) {
         await repoRef.current.upsertSession({
-          id: dictSessionId,
-          title: `Quick Dictations · ${todayDateString()}`,
+          id: sessionId,
+          title: `Quick Dictations · ${day}`,
           mode: "dictation",
           device: devicePlatform,
           status: "completed",
-          startedAt: Date.now(),
-          endedAt: Date.now(),
+          startedAt: d.at,
+          endedAt: d.at,
           durationSec: 0,
           segmentCount: 1,
           tags: ["dictation"],
           updatedAt: Date.now(),
         });
       }
-
-      const spokenDurSec = Math.max(
-        1,
-        Math.round(tailDurationSec + (finalTiming?.chunksTranscribedWhileSpeaking ?? 0) * 3)
-      );
       await repoRef.current.upsertSegment({
-        id: `dseg-${Date.now()}`,
-        sessionId: dictSessionId,
-        chunkIndex: Math.min(99999, existingDictSegCount),
-        recordedAt: Date.now(),
+        id: `dseg-${d.at}`,
+        sessionId,
+        chunkIndex: Math.min(99999, earlier),
+        recordedAt: d.at,
         startOffsetSec: 0,
-        endOffsetSec: spokenDurSec,
+        endOffsetSec: Math.max(1, Math.round(d.seconds)),
         speaker: "me",
+        text: d.text,
+        provider: d.provider,
+        scriptMode: d.scriptMode,
+        createdAt: d.at,
+      });
+    },
+    [localRepo, devicePlatform]
+  );
+
+  // The question about a call can be closed here or in the floating bar
+  useEffect(() => onQuietCall(() => setDetectedMeetingApp(null)), []);
+
+  const [voiceTypingOn, setVoiceTypingOn] = useState<boolean | null>(null);
+  // Voice typing in other apps runs without this page, so look whenever Fennec is opened
+  useEffect(() => {
+    if (!isMobileNative || !isDataReady) return;
+    let collecting = false;
+    const look = async () => {
+      if (document.visibilityState !== "visible" || collecting) return;
+      collecting = true;
+      try {
+        setVoiceTypingOn(await mobileBridge.voiceTypingOn());
+        for (const d of await mobileBridge.listDictations()) {
+          await saveDictation(d);
+          await mobileBridge.ackDictations(d.at);
+        }
+      } catch {
+        // They stay on the phone's list until the next time
+      } finally {
+        collecting = false;
+      }
+    };
+    void look();
+    document.addEventListener("visibilitychange", look);
+    return () => document.removeEventListener("visibilitychange", look);
+  }, [isMobileNative, isDataReady, saveDictation]);
+
+  const switchVoiceTyping = useCallback(
+    async (on: boolean) => {
+      try {
+        if (on) await mobileBridge.turnOnVoiceTyping();
+        else {
+          await mobileBridge.turnOffVoiceTyping();
+          setVoiceTypingOn(false);
+        }
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [showToast]
+  );
+
+  const finishDictationCapture = useCallback(async () => {
+    // The key can be released before the microphone has finished opening
+    await dictationStartPromiseRef.current?.catch(() => {});
+    if (!isDictatingRef.current) return;
+    isDictatingRef.current = false;
+    setIsDictating(false);
+    setDictationPhase("transcribing");
+    const live = liveDictationRef.current;
+    liveDictationRef.current = null;
+    const pipe = dictationSessionRef.current;
+    dictationSessionRef.current = null;
+
+    const fail = (msg: string) => {
+      setLiveDictationPreview("");
+      setDictationPhase("error");
+      setDictationBannerText(msg);
+      clearDictationBannerLater(5000);
+      if (isDesktop) desktopBridge.showDictationMessage(msg).catch(() => {});
+      else showToast(msg);
+    };
+
+    try {
+      let result: TranscriptionResult;
+      let durationSec = 0;
+      if (isDesktop) {
+        const captured = await desktopBridge.stopDictation();
+        if (!captured || !live) {
+          live?.cancel();
+          setDictationPhase("idle");
+          return;
+        }
+        durationSec = captured.durationSec;
+        const audioBytes = captured.base64Wav
+          ? Uint8Array.from(atob(captured.base64Wav), (c) => c.charCodeAt(0))
+          : null;
+        result = await live.finish({
+          audioBytes,
+          mimeType: captured.mimeType,
+          heardSpeech: captured.heardSpeech,
+          activeApp: captured.activeApp ?? undefined,
+        });
+      } else {
+        const captured = await webDictationRef.current?.stop();
+        result = await (pipe ?? routerRef.current.createPipelinedDictationSession()).finalize({
+          tailAudioBytes: captured?.audioBytes ?? null,
+          mimeType: captured?.mimeType ?? "audio/wav",
+          tailDurationSec: 0,
+        });
+      }
+      setLiveDictationPreview("");
+      if (result.isSilence || !result.text.trim()) {
+        dictationInsertRef.current = null;
+        fail("Didn't catch that. Try again.");
+        return;
+      }
+
+      const insert = dictationInsertRef.current;
+      dictationInsertRef.current = null;
+      if (insert) {
+        insert(result.text);
+        if (isDesktop) desktopBridge.updateDictationPill("idle").catch(() => {});
+        setDictationBannerText("Added to your note");
+      } else if (isDesktop) {
+        const placed = await desktopBridge.injectDictatedText(result.text);
+        setMacNeedsAccessibility(Boolean(placed.needsAccessibility));
+        setDictationBannerText(placed.inserted ? "Typed at your cursor" : "Copied");
+      } else {
+        await navigator.clipboard?.writeText(result.text).catch(() => {});
+        setDictationBannerText("Copied");
+        showToast("Copied");
+      }
+      setLastDictatedText(result.text);
+      setDictationPhase("done");
+      clearDictationBannerLater(6000);
+
+      // Bookkeeping comes last, so it never delays the text
+      await saveDictation({
         text: result.text,
-        provider: result.provider,
+        at: Date.now(),
+        seconds: durationSec,
+        provider: result.provider === "groq" ? "groq" : "gemini",
         scriptMode: result.scriptMode,
-        createdAt: Date.now(),
+        polishedByGroq: result.timing?.polishProvider === "groq_llm",
       });
     } catch (err) {
-      setLiveDictationPreview("");
-      const msg = err instanceof Error ? err.message : String(err);
-      setDictationPhase("error");
-      setDictationBannerText(`Dictation error: ${msg}`);
-      clearDictationBannerLater(6000);
-      if (isDesktop) {
-        desktopBridge.updateDictationPill("idle").catch(() => {});
-      }
-      showToast(`Dictation error: ${msg}`);
+      fail(err instanceof Error ? err.message : String(err));
     }
-  }, [isDesktop, devicePlatform, clearDictationBannerLater, showToast]);
+  }, [isDesktop, saveDictation, clearDictationBannerLater, showToast]);
 
   const handleToggleDictation = useCallback(async () => {
     if (!isDictatingRef.current) {
@@ -2528,15 +2760,18 @@ export function App() {
     }
   }, [startDictationCapture, finishDictationCapture]);
 
-  const handleCancelDictation = useCallback(async () => {
+  /** `fromKey`: the voice key already stopped the microphone and hid the bar. */
+  const handleCancelDictation = useCallback(async (fromKey = false) => {
+    dictationInsertRef.current = null;
     isDictatingRef.current = false;
-    handsFreeRef.current = false;
     setIsDictating(false);
     setDictationPhase("idle");
     setLiveDictationPreview("");
+    liveDictationRef.current?.cancel();
+    liveDictationRef.current = null;
     dictationSessionRef.current = null;
     if (isDesktop) {
-      await desktopBridge.cancelDictation().catch(() => {});
+      if (!fromKey) await desktopBridge.cancelDictation().catch(() => {});
     } else if (webDictationRef.current) {
       await webDictationRef.current.stop().catch(() => {});
       webDictationRef.current = null;
@@ -2592,7 +2827,6 @@ export function App() {
         .updateShortcuts(prefsRef.current.recordShortcut, prefsRef.current.dictationShortcut)
         .then((status) => {
           setMacNeedsAccessibility(status.needsAccessibility);
-          setShortcutWarning(status.warning ?? null);
           if (
             status.registered &&
             status.activeDictationShortcut &&
@@ -2611,15 +2845,17 @@ export function App() {
     syncDesktopShortcuts();
 
     // Re-check Accessibility trust cleanly whenever the user returns from macOS System Settings
+    let waitingForPermission = true;
     const onDesktopFocus = () => {
       desktopBridge
         .checkPermissions()
         .then((p) => {
           const needsAx = p.platform === "macos" && p.accessibility !== "granted";
+          waitingForPermission = needsAx;
           setMacNeedsAccessibility((prev) => {
             if (prev && !needsAx) {
               syncDesktopShortcuts();
-              showToast("Accessibility enabled — Auto-Paste & single-key dictation are live!");
+              showToast("All set. Hold fn and talk.");
             }
             return needsAx;
           });
@@ -2627,6 +2863,10 @@ export function App() {
         .catch(() => {});
     };
     window.addEventListener("focus", onDesktopFocus);
+    // Notice the permission as soon as it is switched on, while System Settings is still in front
+    const permissionTimer = window.setInterval(() => {
+      if (waitingForPermission) onDesktopFocus();
+    }, 2500);
 
     Promise.all([
       desktopBridge.onAudioLevels((lv) => publishAudioLevels(lv)),
@@ -2650,11 +2890,12 @@ export function App() {
         if (prefsRef.current.autoRecordDetectedMeetings) {
           showToast(`${ev.appName} detected — auto-recording started.`);
           startMeetingRef.current("meeting", `${ev.appName} Call`);
-        } else {
+        } else if (!isQuiet(ev.appName)) {
           setDetectedMeetingApp(ev.appName);
         }
       }),
-      desktopBridge.onMeetingEnded(() => {
+      desktopBridge.onMeetingEnded((ev) => {
+        callEnded(ev.appName);
         setDetectedMeetingApp(null);
       }),
       desktopBridge.onToggleDictationRequested(() => {
@@ -2664,32 +2905,13 @@ export function App() {
         cancelDictationRef.current();
       }),
       desktopBridge.onDictationHotkeyAction((action) => {
-        if (action === "start_hold") {
-          startDictRef.current();
-        } else if (action === "lock_hands_free") {
-          handsFreeRef.current = true;
-          if (!isDictatingRef.current) {
-            startDictRef.current();
-          }
-        } else if (action === "stop") {
-          finishDictRef.current();
-        } else if (action === "cancel") {
-          cancelDictationRef.current();
-        }
+        // On Windows the key only sends these events, so the app starts the microphone there
+        const nativeStart = /Mac/i.test(navigator.platform || navigator.userAgent);
+        if (action === "start_hold" || action === "lock_hands_free") void startDictRef.current(nativeStart);
+        else if (action === "stop") void finishDictRef.current();
+        else if (action === "cancel") void cancelDictationRef.current(nativeStart);
       }),
-      desktopBridge.onDictationChunk((chunk) => {
-        const pipe = dictationSessionRef.current;
-        if (!pipe || !chunk.base64Wav) return;
-        const bin = atob(chunk.base64Wav);
-        const bytes = new Uint8Array(bin.length);
-        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-        pipe.pushStreamingChunk({
-          index: chunk.index,
-          audioBytes: bytes,
-          mimeType: chunk.mimeType,
-          durationSec: chunk.durationSec,
-        });
-      }),
+      desktopBridge.onDictationPcm((frame) => liveDictationRef.current?.push(frame)),
     ])
       .then((fns) => {
         if (cancelled) fns.forEach((f) => f());
@@ -2700,6 +2922,7 @@ export function App() {
     return () => {
       cancelled = true;
       window.removeEventListener("focus", onDesktopFocus);
+      window.clearInterval(permissionTimer);
       unsubs.forEach((f) => f());
     };
   }, [isDesktop, flushOfflineQueue, refreshPendingCount, showToast]);
@@ -2710,11 +2933,10 @@ export function App() {
     const unsubs: Array<() => void> = [];
     let cancelled = false;
 
-    mobileBridge.getAudioDeviceStatus().then(setMobileAudioStatus).catch(() => {});
     mobileBridge
       .getActiveCallStatus()
       .then((st) => {
-        if (st.active && !isRecordingRef.current) {
+        if (st.active && !isRecordingRef.current && !isQuiet(st.appName || "Phone Call")) {
           setDetectedMeetingApp(st.appName || "Phone Call");
         }
       })
@@ -2729,26 +2951,21 @@ export function App() {
       mobileBridge.onNativeChunkProcessed(async (ev) => {
         await ingestNativeCompletedResults();
         if (ev.remaining > 0) {
-          setIsSyncingQueue(true);
           setTranscribeStepLabel(
             `Finishing ${ev.remaining} part${ev.remaining === 1 ? "" : "s"} in background (2 parallel keys)…`
           );
         } else {
-          setIsSyncingQueue(false);
           setTranscribeStepLabel(null);
         }
       }),
-      mobileBridge.onDeviceChanged((st) => {
-        setMobileAudioStatus(st);
-        showToast(`Using mic: ${st.activeInputName}`);
-      }),
       mobileBridge.onCallDetected((ev) => {
-        if (ev.active && !isRecordingRef.current) {
+        if (ev.active && !isRecordingRef.current && !isQuiet(ev.appName || "Phone Call")) {
           setDetectedMeetingApp(ev.appName || "Phone Call");
         } else if (!ev.active) {
           setDetectedMeetingApp(null);
         }
       }),
+      mobileBridge.onMicProblem(setMicProblem),
       mobileBridge.onRecordingStopped(async (endedSid) => {
         if (
           suppressAndroidStopRef.current === endedSid ||
@@ -2776,9 +2993,6 @@ export function App() {
             updatedAt: Date.now(),
           };
           await repoRef.current.upsertSession(completed).catch(() => {});
-          if (repoRef.current.mode === "firebase") {
-            await localRepo.upsertSession(completed).catch(() => {});
-          }
           if (prefsRef.current.autoSummarizeMeetings && existing.mode === "meeting") {
             autoSummarizeQueueRef.current.add(endedSid);
           }
@@ -2811,8 +3025,9 @@ export function App() {
   const handleSummarizeSession = async (
     session: RecordingSession,
     sessionSegments: TranscriptSegment[],
-    detailLevel: SummaryDetailLevel = "quick"
+    requestedLevel?: SummaryDetailLevel
   ) => {
+    const detailLevel = requestedLevel ?? chooseSummaryDetail(sessionSegments, prefsRef.current.summaryStyle);
     const hasGemini = extractGeminiApiKeys(keysRef.current.geminiApiKey).length > 0;
     const hasGroq = Boolean(keysRef.current.groqApiKey.trim());
     if (!hasGemini && !hasGroq) {
@@ -2835,8 +3050,12 @@ export function App() {
         groqApiKey: keysRef.current.groqApiKey,
         groqModel: keysRef.current.groqPolishModel,
         detailLevel,
-        session,
+        session: localRepo.getSession(session.id) ?? session,
         segments: sessionSegments,
+        vocabulary: [
+          ...(prefsRef.current.customVocabulary ?? []),
+          ...(prefsRef.current.dictionaryEntries ?? []).map((d) => d.word.trim()).filter(Boolean),
+        ],
       });
       setUsage(
         recordUsageEvent({
@@ -2846,40 +3065,200 @@ export function App() {
           kind: "summary",
         })
       );
-      const updatedSession: RecordingSession = {
-        ...session,
-        title:
-          session.title.startsWith("Meeting ·") ||
-          session.title.startsWith("Field Note ·") ||
-          session.title.startsWith("Recovered Meeting ·")
+      await patchSession(
+        session.id,
+        (latest) => ({
+          title: /^(Meeting|Field Note|Recovered Meeting) ·/.test(latest.title)
             ? generated.suggestedTitle
-            : session.title,
-        tags: Array.from(new Set([...session.tags, ...generated.tags])),
-        summary: generated.summary,
-        updatedAt: Date.now(),
-      };
-      await repoRef.current.upsertSession(updatedSession);
-      if (repoRef.current.mode === "firebase") {
-        await localRepo.upsertSession(updatedSession).catch(() => {});
-        syncLocalAndCloud(true).catch(() => {});
-      }
-      showToast(
-        detailLevel === "deep"
-          ? `Deep Insights ready (${generated.modelUsed}).`
-          : `Quick Summary ready (${generated.modelUsed}).`
+            : latest.title,
+          tags: Array.from(new Set([...latest.tags, ...generated.tags])),
+          summary: {
+            ...generated.summary,
+            actionItems: mergeActionItems(latest.summary?.actionItems ?? [], generated.summary.actionItems),
+          },
+        }),
+        session
       );
+      showToast(detailLevel === "deep" ? "Full meeting notes are ready." : "Summary is ready.");
     } catch (err) {
-      showToast(`Summary error: ${err instanceof Error ? err.message : String(err)}`);
+      showToast(`Could not write the summary: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setIsSummarizingId(null);
       setSummarizingMode(null);
     }
   };
+  const romanizeSavedLines = useCallback(
+    async (lines: TranscriptSegment[]) => {
+      try {
+        // One request covers many lines, so even a long meeting costs only a few
+        for (let i = 0; i < lines.length; i += 25) {
+          const batch = lines.slice(i, i + 25);
+          const texts = await routerRef.current.enforceScriptModeForLines(batch.map((l) => l.text));
+          for (const [k, line] of batch.entries()) {
+            const latest = localRepo.getSegment(line.id);
+            // Skip lines edited or deleted while the request was running
+            if (!latest || latest.text !== line.text) continue;
+            await repoRef.current.upsertSegment({
+              ...latest,
+              text: texts[k],
+              words: retimeWords(latest.words, texts[k]),
+              scriptMode: "romanized",
+            });
+          }
+        }
+      } catch (err) {
+        showToast(`Could not convert every line: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    },
+    [localRepo, showToast]
+  );
+
   const summarizeRef = useRef(handleSummarizeSession);
   summarizeRef.current = handleSummarizeSession;
 
+  const [checking, setChecking] = useState<{ id: string; share: number } | null>(null);
+  const checkingRef = useRef<Map<string, Promise<boolean>>>(new Map());
+  const finishedPartsRef = useRef<Map<string, NonNullable<Parameters<typeof writeFinalTranscript>[0]["finished"]>>>(new Map());
+  /** Writes a finished meeting again from its whole recording. False if that was not possible yet. */
+  const checkMeeting = useCallback(
+    (sessionId: string, byHand = false): Promise<boolean> => {
+      const running = checkingRef.current.get(sessionId);
+      if (running) return running;
+      const linesOf = async () => (await localRepo.listAllSegments()).filter((l) => l.sessionId === sessionId);
+      const run = async (): Promise<boolean> => {
+        if (extractGeminiApiKeys(keysRef.current.geminiApiKey).length === 0) {
+          if (byHand) showToast("Add a free Gemini key in Settings first.");
+          checkDone(sessionId);
+          return false;
+        }
+        // Still on the list if the app is closed before this is done
+        checkStarted(sessionId);
+        setChecking({ id: sessionId, share: 0 });
+        try {
+          let saved = await listMeetingAudioChunks(sessionId);
+          if (saved.length === 0) {
+            await ensureSessionAudioFromCloud(sessionId);
+            saved = await listMeetingAudioChunks(sessionId);
+          }
+          const live = await linesOf();
+          if (saved.length === 0 || live.length === 0) {
+            checkDone(sessionId);
+            if (byHand) showToast("The audio of this meeting was not saved, so it can't be written again.");
+            return false;
+          }
+          const audio = [];
+          for (const part of await mixCall(saved)) audio.push(await compactAudio(part));
+          const byHandIds = editedLines();
+          const session = localRepo.getSession(sessionId);
+          if (!session) return false;
+          const finished = finishedPartsRef.current.get(sessionId) ?? new Map();
+          finishedPartsRef.current.set(sessionId, finished);
+          const result = await writeFinalTranscript({
+            apiKey: keysRef.current.geminiApiKey,
+            finished,
+            session,
+            live,
+            audio,
+            recorded: saved,
+            currentNames: () => localRepo.getSession(sessionId)?.speakerMap,
+            corrected: live.filter((l) => byHandIds.has(l.id)),
+            vocabulary: [
+              ...(prefsRef.current.customVocabulary ?? []),
+              ...(prefsRef.current.dictionaryEntries ?? []).map((d) => d.word.trim()).filter(Boolean),
+            ],
+            romanized: prefsRef.current.scriptMode !== "native",
+            onProgress: (share) => setChecking({ id: sessionId, share }),
+          });
+          if (deletedSessionsRef.current.has(sessionId)) return false;
+          const texts = new Map(live.map((l) => [l.id, l.text]));
+          if ((await linesOf()).some((l) => texts.has(l.id) && texts.get(l.id) !== l.text)) {
+            throw new Error("A line was corrected in the meantime.");
+          }
+          finishedPartsRef.current.delete(sessionId);
+          await keepFirstVersion({ sessionId, lines: live, speakerMap: session.speakerMap });
+          // The voices heard live belong to the old numbers
+          sessionRostersRef.current.delete(sessionId);
+          const labels = [...new Set(result.lines.map((l) => l.speakerLabel ?? "Speaker 1"))].filter((l) => l !== "Me");
+          await repoRef.current.replaceLines(sessionId, result.replaced, result.lines, {
+            speakerMap: result.speakerMap,
+            speakerRoster: labels.map((label) => ({ label })),
+            segmentCount: live.length - result.replaced.length + result.lines.length,
+          });
+          checkDone(sessionId);
+          showToast(`Final transcript is ready: ${result.people} ${result.people === 1 ? "speaker" : "speakers"}.`);
+          return true;
+        } catch (err) {
+          checkLater(sessionId);
+          if (byHand) showToast("Google is busy right now. Fennec will try this meeting again by itself.");
+          console.warn("Final transcript postponed:", err instanceof Error ? err.message : String(err));
+          return false;
+        } finally {
+          setChecking((c) => (c?.id === sessionId ? null : c));
+        }
+      };
+      const promise = run().finally(() => checkingRef.current.delete(sessionId));
+      checkingRef.current.set(sessionId, promise);
+      return promise;
+    },
+    [localRepo, ensureSessionAudioFromCloud, showToast]
+  );
+
+  /** Puts back what was written live. */
+  const restoreLive = useCallback(
+    async (sessionId: string) => {
+      const first = await getFirstVersion(sessionId);
+      if (!first) return;
+      const now = (await localRepo.listAllSegments()).filter((l) => l.sessionId === sessionId && l.id.includes("-final-"));
+      await repoRef.current.replaceLines(sessionId, now.map((l) => l.id), first.lines, {
+        speakerMap: first.speakerMap ?? {},
+        segmentCount: first.lines.length,
+      });
+      await dropFirstVersion(sessionId);
+      checkDone(sessionId);
+      showToast("The live transcript is back.");
+    },
+    [localRepo, showToast]
+  );
+
+  /** Writes the summary from what is saved now. */
+  const summarizeSaved = async (sessionId: string) => {
+    const session = localRepo.getSession(sessionId);
+    const lines = (await localRepo.listAllSegments()).filter((l) => l.sessionId === sessionId);
+    if (session && lines.length > 0) {
+      await summarizeRef.current(session, lines, session.summary?.topics?.length ? "deep" : undefined);
+    }
+  };
+  const recheckRef = useRef<(id: string, byHand?: boolean) => Promise<void>>(async () => {});
+  recheckRef.current = async (id, byHand) => {
+    // The summary names people, so it is written again once they are known
+    if ((await checkMeeting(id, byHand)) && (byHand || prefsRef.current.autoSummarizeMeetings)) await summarizeSaved(id);
+  };
+
+  const finishMeetingRef = useRef<(s: RecordingSession, l: TranscriptSegment[]) => Promise<void>>(async () => {});
+  finishMeetingRef.current = async (session, lines) => {
+    const check = checkMeeting(session.id);
+    const inTime = await Promise.race([
+      check.then(() => true),
+      new Promise<boolean>((done) => window.setTimeout(() => done(false), SUMMARY_WAITS_MS)),
+    ]);
+    if (inTime) return summarizeSaved(session.id);
+    await summarizeRef.current(session, lines).catch(() => {});
+    if (await check) await summarizeSaved(session.id);
+  };
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      if (!navigator.onLine || checkingRef.current.size > 0) return;
+      const id = nextCheckDue();
+      if (!id) return;
+      if (localRepo.getSession(id)) void recheckRef.current(id);
+      else checkDone(id);
+    }, 60_000);
+    return () => window.clearInterval(timer);
+  }, [localRepo]);
+
   const activeSession = useMemo(
-    () => sessions.find((s) => s.id === selectedSessionId) ?? sessions[0] ?? null,
+    () => sessions.find((s) => s.id === selectedSessionId) ?? sessions.find((s) => s.mode !== "dictation") ?? null,
     [sessions, selectedSessionId]
   );
 
@@ -2895,15 +3274,20 @@ export function App() {
 
   const hasApiKeys = Boolean(keys.geminiApiKey.trim() || keys.groqApiKey.trim());
 
+  const update = useAppUpdate(
+    isRecording || isPaused || isStarting || isDictating || dictationPhase === "transcribing",
+    showToast
+  );
+
   if (showOnboarding) {
     return (
       <OnboardingWizard
         isDesktop={isDesktop}
         isMobileNative={isMobileNative}
         keys={keys}
-        preferences={preferences}
-        firebaseConfig={firebaseConfig}
-        firebaseUserEmail={fbUserEmail}
+        userEmail={fbUserEmail}
+        accountLoaded={accountLoaded}
+        keysInAccount={Boolean(fbUserEmail && keysInAccount)}
         onSaveKeys={(next) => {
           setKeys(next);
           saveProviderKeys(next);
@@ -2912,21 +3296,8 @@ export function App() {
           setFirebaseConfig(cfg);
           saveFirebaseConfig(cfg);
         }}
-        onGoogleSignIn={async () => {
-          await performGoogleSignIn();
-        }}
-        onEmailAuth={async (email, password, authMode) => {
-          if (!fbHandles) throw new Error("Firebase not initialized yet — click Connect Config first.");
-          if (authMode === "signup") {
-            await signUpWithEmail(fbHandles.auth, email, password);
-          } else {
-            await signInWithEmail(fbHandles.auth, email, password);
-          }
-        }}
-        onComplete={() => {
-          setShowOnboarding(false);
-          showToast("You're all set — tap Start Recording anytime!");
-        }}
+        onGoogleSignIn={performGoogleSignIn}
+        onComplete={() => setShowOnboarding(false)}
       />
     );
   }
@@ -2938,7 +3309,6 @@ export function App() {
         openMobile={mobileRailOpen}
         onCloseMobile={() => setMobileRailOpen(false)}
         isDesktop={isDesktop}
-        isMobileNative={isMobileNative}
         activeTab={activeTab}
         onSelectTab={setActiveTab}
         sessions={sessions}
@@ -2946,16 +3316,10 @@ export function App() {
         selectedSessionId={activeSession?.id ?? null}
         onSelectSession={setSelectedSessionId}
         onRenameSession={async (sess, newTitle) => {
-          const updated = { ...sess, title: newTitle, updatedAt: Date.now() };
-          await repo.upsertSession(updated);
-          if (repo.mode === "firebase") await localRepo.upsertSession(updated).catch(() => {});
-          showToast(`Renamed to "${newTitle}"`);
+          await repo.upsertSession({ ...sess, title: newTitle, updatedAt: Date.now() });
         }}
         onDeleteSession={async (id) => {
-          await deleteMeetingAudioForSession(id);
-          await repo.deleteSession(id);
-          if (repo.mode === "firebase") await localRepo.deleteSession(id).catch(() => {});
-          showToast("Meeting deleted.");
+          await deleteSessionEverywhere(id);
         }}
         onCopySessionTranscript={async (sess, segs) => {
           const txt = segs
@@ -2963,291 +3327,143 @@ export function App() {
             .join("\n");
           if (isDesktop) await desktopBridge.writeClipboardText(txt).catch(() => {});
           else await navigator.clipboard?.writeText(txt).catch(() => {});
-          showToast("Transcript copied to clipboard.");
+          showToast("Copied");
         }}
         searchQuery={searchQuery}
         onSearchChange={setSearchQuery}
-        modeFilter={modeFilter}
-        onModeFilterChange={setModeFilter}
+        isRecording={isRecording}
+        isPaused={isPaused}
+        isStarting={isStarting}
+        elapsedSec={elapsedSec}
+        onStartStop={handleStartStop}
+        onPauseResume={handlePauseResume}
         isOnline={isOnline}
         pendingChunks={pendingChunks}
-        isSyncingQueue={isSyncingQueue}
+        audioUploadsPending={audioUpload.pending}
         cloudConnected={repo.mode === "firebase"}
-        firebaseConfigured={Boolean(firebaseConfig)}
-        hasApiKeys={hasApiKeys}
-        dictionaryCount={(preferences.dictionaryEntries ?? []).length}
-        snippetCount={(preferences.snippets ?? []).length}
-        scratchpadCount={scratchpadNotes.length}
-        pinnedTools={uiPrefs.pinnedTools}
-        toolsExpanded={uiPrefs.showToolsExpanded}
-        onToggleToolsExpanded={() => {
-          const next = { ...uiPrefs, showToolsExpanded: !uiPrefs.showToolsExpanded };
-          setUiPrefs(next);
-          saveUiPrefs(next);
-        }}
-        onOpenCommandPalette={() => setCmdPaletteOpen(true)}
-        onFlushQueue={flushOfflineQueue}
-        onOpenSettings={() => openSettings("providers")}
+        update={update}
+        syncProblem={Boolean(cloudSyncError ?? accountProblem)}
+        onOpenSettings={(tab) => openSettings(tab ?? "desktop")}
       />
 
       <main className="relative z-10 flex min-w-0 flex-1 flex-col overflow-hidden">
-        <div className="flex h-[52px] items-center justify-between border-b border-[var(--hairline)] px-4 md:hidden">
+        <div className="flex h-[52px] items-center justify-between px-4 md:hidden">
           <button
             type="button"
             onClick={() => setMobileRailOpen(true)}
-            className="flex items-center gap-2 text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
+            aria-label="Menu"
+            className="-ml-1 p-1 text-[var(--ink-secondary)]"
           >
-            <Menu className="h-4 w-4" />
-            <img src="/fennec-logo.png" alt="Fennec" className="h-4 w-4 object-contain" />
-            <span className="font-mono-tech text-[12px] font-medium tracking-[0.06em] text-[var(--ink-primary)]">
-              Fennec
-            </span>
+            <Menu className="h-5 w-5" />
           </button>
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={handleToggleDictation}
-              className={`flex items-center gap-1.5 rounded-full border px-2.5 py-1 font-mono-tech text-[10px] font-medium transition ${
-                isDictating
-                  ? "border-[var(--accent-brass)] bg-[var(--accent-brass-soft)] text-[var(--ink-primary)]"
-                  : "border-[var(--hairline-strong)] bg-white/[0.03] text-[var(--ink-secondary)]"
-              }`}
-            >
-              <Mic className="h-3 w-3 text-[var(--accent-brass)]" />
-              {isDictating ? "STOP" : "DICTATE"}
-            </button>
-            <button
-              type="button"
-              onClick={() => openSettings(!hasApiKeys ? "providers" : firebaseConfig && !fbUserEmail ? "firebase" : "providers")}
-              className={`flex items-center gap-1 rounded-full border px-2.5 py-1 font-mono-tech text-[10px] font-medium ${
-                !hasApiKeys
-                  ? "border-[var(--accent-brass)]/50 bg-[var(--accent-brass-soft)] text-[var(--accent-brass)]"
-                  : firebaseConfig && !fbUserEmail
-                    ? "border-[var(--accent-brass)]/50 bg-[var(--accent-brass-soft)] text-[var(--accent-brass)]"
-                    : fbUserEmail
-                      ? "border-[#79B487]/35 text-[#79B487]"
-                      : "border-[var(--hairline-strong)] text-[var(--ink-secondary)]"
-              }`}
-              title="Preferences, Sync & API Keys"
-            >
-              <Settings className="h-3 w-3" />
-              {!hasApiKeys
-                ? "ADD KEY"
-                : firebaseConfig && !fbUserEmail
-                  ? "SIGN IN"
-                  : pendingChunks > 0
-                    ? `${pendingChunks}`
-                    : fbUserEmail
-                      ? "CLOUD"
-                      : ""}
-            </button>
-          </div>
+          <button
+            type="button"
+            onClick={() => openSettings(!hasApiKeys ? "providers" : firebaseConfig && !fbUserEmail ? "firebase" : "desktop")}
+            className="flex items-center gap-2 text-[13px] text-[var(--ink-secondary)]"
+          >
+            {!hasApiKeys
+              ? "Add key"
+              : firebaseConfig && !fbUserEmail
+                ? "Sign in to sync"
+                : !isOnline
+                  ? "Offline, saved here"
+                  : audioUpload.pending > 0
+                    ? `Uploading (${audioUpload.pending})`
+                    : ""}
+            <Settings className="h-5 w-5" />
+          </button>
         </div>
 
-        {!isOnline && (
-          <div className="border-b border-[var(--accent-brass)]/35 bg-[var(--accent-brass-soft)] px-5 py-1.5 text-center font-mono-tech text-[11px] tracking-[0.04em] text-[var(--ink-primary)]">
-            OFFLINE — RECORDING SAFELY ON DEVICE · AUTO-TRANSCRIBES &amp; SYNCS WHEN ONLINE
-          </div>
-        )}
-
-        {/* Live Step-by-Step Dictation Activity Strip (Mobile + Desktop) */}
-        {dictationPhase !== "idle" && (
-          <div
-            className={`flex flex-wrap items-center justify-between gap-2 border-b px-4 py-2 text-[12px] ${
-              dictationPhase === "error"
-                ? "border-[var(--accent-record)]/45 bg-[var(--accent-record)]/14 text-[var(--ink-primary)]"
-                : dictationPhase === "done"
-                  ? "border-[#79B487]/40 bg-[#79B487]/12 text-[var(--ink-primary)]"
-                  : "border-[var(--accent-brass)]/45 bg-[var(--accent-brass-soft)] text-[var(--ink-primary)]"
-            }`}
-          >
-            <div className="flex min-w-0 flex-1 items-center gap-2">
-              {dictationPhase === "listening" ? (
-                <span className="animate-rec-led h-2 w-2 shrink-0 rounded-full bg-[var(--accent-record)]" />
-              ) : dictationPhase === "transcribing" || dictationPhase === "polishing" ? (
-                <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--accent-brass)]" />
-              ) : dictationPhase === "done" ? (
-                <Check className="h-3.5 w-3.5 shrink-0 text-[#79B487]" />
-              ) : null}
-              <div className="min-w-0">
-                <div className="truncate font-medium">{dictationBannerText}</div>
-                {dictationPhase === "done" && isDesktop && macNeedsAccessibility && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    desktopBridge.requestAccessibilityPermission().catch(() => {});
-                  }}
-                  className="btn-tactile rounded-md bg-[var(--accent-brass)] px-2.5 py-1 text-[11px] font-semibold text-[#0D0C0B]"
-                >
-                  Enable Auto-Paste
-                </button>
-              )}
-              {dictationPhase === "done" && lastDictatedText && (
-                  <div className="mt-0.5 truncate text-[11.5px] text-[var(--ink-secondary)]">
-                    “{lastDictatedText}”
-                  </div>
-                )}
-              </div>
-            </div>
-            <div className="flex shrink-0 items-center gap-2">
-              {dictationPhase === "listening" && (
-                <button
-                  type="button"
-                  onClick={finishDictationCapture}
-                  className="rounded-md bg-[var(--accent-brass)] px-2.5 py-1 text-[11px] font-semibold text-[#0D0C0B]"
-                >
-                  Finish
-                </button>
-              )}
-              {dictationPhase === "done" && isDesktop && macNeedsAccessibility && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    desktopBridge.requestAccessibilityPermission().catch(() => {});
-                  }}
-                  className="btn-tactile rounded-md bg-[var(--accent-brass)] px-2.5 py-1 text-[11px] font-semibold text-[#0D0C0B]"
-                >
-                  Enable Auto-Paste
-                </button>
-              )}
-              {dictationPhase === "done" && lastDictatedText && (
-                <button
-                  type="button"
-                  onClick={async () => {
-                    if (isDesktop) await desktopBridge.writeClipboardText(lastDictatedText).catch(() => {});
-                    else await navigator.clipboard?.writeText(lastDictatedText).catch(() => {});
-                    setDictationCopied(true);
-                  }}
-                  className="inline-flex items-center gap-1 rounded-md border border-[var(--hairline-strong)] px-2 py-1 text-[11px] text-[var(--ink-primary)] hover:bg-white/[0.08]"
-                >
-                  {dictationCopied ? <Check className="h-3 w-3 text-[#79B487]" /> : <Copy className="h-3 w-3" />}
-                  {dictationCopied ? "Copied" : "Copy"}
-                </button>
-              )}
+        {/* On a computer the voice bar shows all of this */}
+        {!isDesktop && dictationPhase !== "idle" && (
+          <div className="mx-4 mb-2 flex items-center gap-3 rounded-2xl bg-white/[0.06] px-4 py-3 text-[14px] text-[var(--ink-primary)]">
+            {dictationPhase === "listening" ? (
+              <span className="animate-rec-led h-2.5 w-2.5 shrink-0 rounded-full bg-[var(--accent-record)]" />
+            ) : dictationPhase === "transcribing" ? (
+              <Loader2 className="h-4 w-4 shrink-0 animate-spin" />
+            ) : null}
+            <span className="min-w-0 flex-1 truncate">
+              {dictationPhase === "listening"
+                ? liveDictationPreview || "Listening"
+                : dictationPhase === "transcribing"
+                  ? "Writing"
+                  : dictationPhase === "done"
+                    ? `Copied: ${lastDictatedText}`
+                    : dictationBannerText}
+            </span>
+            {dictationPhase === "listening" && (
               <button
                 type="button"
-                onClick={() => {
-                  if (dictationPhase === "listening") {
-                    handleCancelDictation();
-                  }
-                  setDictationPhase("idle");
-                }}
-                className="p-1 text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
-                aria-label="Dismiss dictation status"
+                onClick={finishDictationCapture}
+                className="shrink-0 rounded-full bg-[#F5F2EC] px-4 py-1.5 text-[13px] font-semibold text-[#12110F]"
               >
-                <X className="h-3.5 w-3.5" />
+                Done
               </button>
-            </div>
+            )}
+            <button
+              type="button"
+              aria-label="Dismiss"
+              onClick={() => {
+                if (dictationPhase === "listening") void handleCancelDictation();
+                setDictationPhase("idle");
+              }}
+              className="shrink-0 p-1 text-[var(--ink-muted)]"
+            >
+              <X className="h-4 w-4" />
+            </button>
           </div>
         )}
 
         <div key={activeTab} className="animate-view-enter min-h-0 flex-1">
+          <ViewBoundary onHome={() => setActiveTab("home")}>
           {activeTab === "home" && (
             <HomeView
               isDesktop={isDesktop}
               isMobileNative={isMobileNative}
+              isDataReady={isDataReady}
               isRecording={isRecording}
               isPaused={isPaused}
+              isStarting={isStarting}
               isDictating={isDictating}
               preferences={preferences}
-              usage={usage}
               sessions={sessions}
-              segments={segments}
-              pendingChunks={pendingChunks}
-              queueProgress={queueProgress}
+              hasApiKeys={hasApiKeys}
               detectedMeetingApp={detectedMeetingApp}
-              mobileAudioStatus={mobileAudioStatus}
+              macNeedsAccessibility={isDesktop && macNeedsAccessibility}
               mobileMicMode={mobileMicMode}
               mobileSpeakerphoneOn={mobileSpeakerphoneOn}
-              hasApiKeys={hasApiKeys}
-              geminiKeyCount={countGeminiApiKeys(keys.geminiApiKey)}
-              firebaseConfigured={Boolean(firebaseConfig)}
-              cloudUserEmail={fbUserEmail}
-              cloudSyncing={cloudSyncStatus === "syncing"}
-              cloudSyncError={cloudSyncError}
-              macNeedsAccessibility={isDesktop && macNeedsAccessibility}
-              shortcutWarning={shortcutWarning}
+              updateReady={isDesktop ? null : update.ready}
+              onUpdate={() => void update.install()}
               onRequestAccessibility={() => {
                 desktopBridge.requestAccessibilityPermission().catch(() => {});
-                showToast("Toggle Fennec ON in Privacy & Security → Accessibility, then return.");
               }}
               onQuickPasteKey={handleQuickSmartPasteKey}
-              onOpenCloudSync={() => openSettings("firebase")}
-              onQuickGoogleSignIn={async () => {
-                await performGoogleSignIn();
-                showToast("Signed in with Google — syncing notes!");
-              }}
-              onSyncCloudNow={() => {
-                syncLocalAndCloud(false).catch(() => {});
-              }}
-              onOpenInsights={() => setActiveTab("insights")}
-              onOpenCommandPalette={() => setCmdPaletteOpen(true)}
+              onOpenSettings={() => openSettings("desktop")}
               onChangeMobileMicMode={setMobileMicMode}
               onToggleSpeakerphone={async () => {
                 const next = !mobileSpeakerphoneOn;
-                const ok = await mobileBridge.setSpeakerphone(next);
-                if (ok) {
-                  setMobileSpeakerphoneOn(next);
-                  showToast(
-                    next
-                      ? "Speakerphone turned ON — Fennec can now hear both sides of the call."
-                      : "Speakerphone turned OFF."
-                  );
-                } else {
-                  showToast("Turn on Speakerphone inside your active call screen so Fennec hears both sides.");
-                }
+                if (await mobileBridge.setSpeakerphone(next)) setMobileSpeakerphoneOn(next);
+                else showToast("Turn on speakerphone in the call itself.");
               }}
-              onStartMeeting={(titleOverride) => {
-                if (isRecording || isPaused) stopRecordingSession();
-                else startRecordingSession("meeting", titleOverride);
-              }}
-              onPauseResume={handlePauseResume}
-              onStartCallRecording={async (callTitle) => {
-                if (isRecording) {
-                  await stopRecordingSession();
-                  return;
-                }
+              onStartMeeting={(title) => void startRecordingSession("meeting", title)}
+              onStartSolo={() => void startRecordingSession("lifelog")}
+              onStartCallRecording={async (title) => {
                 setMobileMicMode("call_speaker");
                 mobileMicModeRef.current = "call_speaker";
-                const spkOk = await mobileBridge.setSpeakerphone(true);
-                if (spkOk) setMobileSpeakerphoneOn(true);
-                await startRecordingSession("meeting", callTitle || "Phone Call");
+                if (await mobileBridge.setSpeakerphone(true)) setMobileSpeakerphoneOn(true);
+                await startRecordingSession("meeting", title || "Phone call");
               }}
-              onStartLifelog={() => startRecordingSession("lifelog")}
               onToggleDictation={handleToggleDictation}
-              onToggleAutoRecordMeetings={(val) => {
-                const next = { ...preferences, autoRecordDetectedMeetings: val };
-                setPreferences(next);
-                saveUserPreferences(next);
-                showToast(
-                  val
-                    ? "Auto-record ON for Discord, Google Meet, WhatsApp & Zoom."
-                    : "Auto-record OFF — Fennec will prompt from the corner orb instead."
-                );
+              voiceTypingOn={voiceTypingOn}
+              onTurnOnVoiceTyping={() => void switchVoiceTyping(true)}
+              onDismissDetectedMeeting={() => {
+                if (detectedMeetingApp) quietCall(detectedMeetingApp);
+                setDetectedMeetingApp(null);
               }}
-              onChangeDictationProfile={(profile: DictationProfile) => {
-                const next = { ...preferences, dictationProfile: profile };
-                setPreferences(next);
-                saveUserPreferences(next);
-              }}
-              onChangeMeetingTranscriptionMode={(meetingTranscriptionMode: MeetingTranscriptionMode) => {
-                const next = { ...preferences, meetingTranscriptionMode };
-                setPreferences(next);
-                saveUserPreferences(next);
-                showToast(
-                  meetingTranscriptionMode === "live_stream"
-                    ? "Instant Live Words ON — words appear live as people talk."
-                    : "Label Each Speaker ON — separates Speaker 1, Speaker 2 and works offline."
-                );
-              }}
-              onDismissDetectedMeeting={() => setDetectedMeetingApp(null)}
               onOpenSession={(sid) => {
                 setSelectedSessionId(sid);
                 setActiveTab("timeline");
               }}
-              onOpenDictations={() => setActiveTab("dictations")}
-              onOpenAsk={() => setActiveTab("qa")}
-              onOpenSettings={(tab) => openSettings(tab ?? "providers")}
             />
           )}
 
@@ -3263,8 +3479,6 @@ export function App() {
               isRecordingThisSession={Boolean(isRecording && activeSession?.id === activeSessionId)}
               isPausedThisSession={Boolean(isPaused && activeSession?.id === pausedSessionId)}
               isRecordingAny={isRecording}
-              liveStreamActive={activeRecordingLiveStream}
-              liveStreamStatus={liveStreamStatus}
               liveInterimText={liveInterimText}
               elapsedSec={elapsedSec}
               pendingChunks={pendingChunks}
@@ -3279,37 +3493,39 @@ export function App() {
               transcribeError={transcribeError}
               scriptMode={preferences.scriptMode}
               chunkDurationSec={preferences.chunkDurationSec}
+              audioUploadsPending={audioUpload.pending}
               onEnsureSessionAudio={ensureSessionAudioFromCloud}
+              onRomanizeLines={preferences.scriptMode === "romanized" ? romanizeSavedLines : undefined}
               onSelectSession={(sid) => setSelectedSessionId(sid)}
               onBackToHome={() => setActiveTab("home")}
               onOpenSessionsList={() => setMobileRailOpen(true)}
-              onPauseRecording={pauseRecordingSession}
               onResumeSession={(sess) => resumeRecordingSession(sess)}
-              onStopRecording={stopRecordingSession}
               onRunMeetingAction={handleRunMeetingAction}
               onRetryQueue={() => {
                 setTranscribeError(null);
+                chunkBackoffRef.current.clear();
+                if (isMobileNative) void mobileBridge.triggerBackgroundSync(true);
                 flushOfflineQueue();
               }}
               onUpdateSession={async (s) => {
                 await repo.upsertSession(s);
-                if (repo.mode === "firebase") await localRepo.upsertSession(s).catch(() => {});
               }}
               onDeleteSession={async (id) => {
-                await deleteMeetingAudioForSession(id);
-                await repo.deleteSession(id);
-                if (repo.mode === "firebase") await localRepo.deleteSession(id).catch(() => {});
+                // Never leave the delete button sitting on whichever meeting comes next
+                if (await deleteSessionEverywhere(id)) setActiveTab("home");
               }}
               onUpdateSegment={async (seg) => {
+                rememberEditedLine(seg.id);
                 await repo.upsertSegment(seg);
-                if (repo.mode === "firebase") await localRepo.upsertSegment(seg).catch(() => {});
               }}
               onDeleteSegment={async (sid, segId) => {
                 await repo.deleteSegment(sid, segId);
-                if (repo.mode === "firebase") await localRepo.deleteSegment(sid, segId).catch(() => {});
               }}
               onSummarizeSession={handleSummarizeSession}
               isSummarizingId={isSummarizingId}
+              checkShare={checking && checking.id === activeSession?.id ? checking.share : null}
+              onCheckMeeting={(id) => void recheckRef.current(id, true)}
+              onRestoreLive={(id) => void restoreLive(id)}
               summarizingMode={summarizingMode}
             />
           )}
@@ -3385,8 +3601,7 @@ export function App() {
                   updatedAt: now,
                 };
                 const next = [note, ...scratchpadNotes];
-                setScratchpadNotes(next);
-                saveScratchpadNotes(next);
+                changeNotes(next);
                 setActiveTab("scratchpad");
                 showToast("Saved to Scratchpad.");
               }}
@@ -3395,15 +3610,18 @@ export function App() {
 
           {activeTab === "scratchpad" && (
             <ScratchpadView
+              voiceKey={formatShortcutLabel(preferences.dictationShortcut, true)}
               notes={scratchpadNotes}
               keys={keys}
               isDesktop={isDesktop}
               isDictating={isDictating}
               onChangeNotes={(next) => {
-                setScratchpadNotes(next);
-                saveScratchpadNotes(next);
+                changeNotes(next);
               }}
-              onToggleDictation={handleToggleDictation}
+              onToggleDictation={(insert) => {
+                if (!isDictating) dictationInsertRef.current = insert;
+                void handleToggleDictation();
+              }}
             />
           )}
 
@@ -3422,46 +3640,16 @@ export function App() {
           {activeTab === "dictations" && (
             <DictationsView
               isDesktop={isDesktop}
-              isDictating={isDictating}
-              keys={keys}
-              preferences={preferences}
               dictationShortcut={preferences.dictationShortcut}
-              dictationProfile={preferences.dictationProfile}
-              onChangeProfile={(profile: DictationProfile) => {
-                const next = { ...preferences, dictationProfile: profile };
-                setPreferences(next);
-                saveUserPreferences(next);
-                showToast(`Dictation engine: ${profile.replace("_", " ")}`);
-              }}
-              livePreview={liveDictationPreview}
-              lastTiming={lastDictationTiming}
               dictations={dictationSegments}
-              onToggleDictation={handleToggleDictation}
               onDeleteDictation={async (sid, segId) => {
                 await repo.deleteSegment(sid, segId);
-                if (repo.mode === "firebase") await localRepo.deleteSegment(sid, segId).catch(() => {});
               }}
             />
           )}
+          </ViewBoundary>
         </div>
       </main>
-
-      {activeTab !== "timeline" && (
-        <TransportDock
-          isDesktop={isDesktop}
-          isRecording={isRecording}
-          isPaused={isPaused}
-          isDictating={isDictating}
-          mode={mode}
-          onModeChange={setMode}
-          elapsedSec={elapsedSec}
-          recordShortcut={preferences.recordShortcut}
-          dictationShortcut={preferences.dictationShortcut}
-          onStartStop={handleStartStop}
-          onPauseResume={handlePauseResume}
-          onToggleDictation={handleToggleDictation}
-        />
-      )}
 
       {/* Native-feeling Mobile Bottom Navigation + One-Thumb IRL Record Trigger */}
       <nav
@@ -3548,18 +3736,18 @@ export function App() {
           }`}
         >
           <Sparkles className="h-[18px] w-[18px]" />
-          <span>Ask AI</span>
+          <span>Ask</span>
         </button>
 
         <button
           type="button"
-          onClick={() => setActiveTab("insights")}
+          onClick={() => setActiveTab("scratchpad")}
           className={`flex min-w-[56px] flex-col items-center gap-0.5 py-1 text-[10px] font-medium transition ${
-            activeTab === "insights" ? "text-[var(--accent-brass)]" : "text-[var(--ink-muted)]"
+            activeTab === "scratchpad" ? "text-[var(--accent-brass)]" : "text-[var(--ink-muted)]"
           }`}
         >
-          <BarChart3 className="h-[18px] w-[18px]" />
-          <span>Usage</span>
+          <NotebookPen className="h-[18px] w-[18px]" />
+          <span>Notes</span>
         </button>
       </nav>
 
@@ -3571,18 +3759,44 @@ export function App() {
         keys={keys}
         preferences={preferences}
         uiPrefs={uiPrefs}
-        firebaseConfig={firebaseConfig}
-        firebaseUserEmail={fbUserEmail}
-        firebaseUid={fbUid}
-        localSessionCount={sessions.length}
-        cloudSyncStatus={cloudSyncStatus}
-        cloudSyncError={cloudSyncError}
-        cloudLastSyncedAt={cloudLastSyncedAt}
-        cloudSessionCount={cloudSessionCount}
+        update={update}
+        voiceTypingOn={voiceTypingOn}
+        onSwitchVoiceTyping={(on) => void switchVoiceTyping(on)}
+        account={{
+          isDesktop,
+          config: firebaseConfig,
+          userEmail: fbUserEmail,
+          meetingCount: sessions.filter((x) => x.mode !== "dictation").length,
+          syncing: cloudSyncStatus === "syncing",
+          syncError: cloudSyncError ?? accountProblem ?? audioUpload.error,
+          lastSyncedAt: cloudLastSyncedAt,
+          audioUpload,
+          keysInAccount,
+          onKeysInAccount: async (on) => accountSyncRef.current?.setKeysOn(on),
+          onGoogleSignIn: performGoogleSignIn,
+          onEmailAuth: async (email, password, authMode) => {
+            if (!fbHandles) throw new Error("Connect your Firebase first.");
+            await (authMode === "signup" ? signUpWithEmail : signInWithEmail)(fbHandles.auth, email, password);
+          },
+          onSignOut: async () => {
+            syncedUidRef.current = null;
+            setCloudSyncStatus("idle");
+            setCloudSyncError(null);
+            if (fbHandles) await signOutFirebase(fbHandles.auth);
+          },
+          onSyncNow: async () => (repo.mode === "firebase" ? syncLocalAndCloud(false) : undefined),
+          onConnect: async (cfg) => {
+            setFirebaseConfig(cfg);
+            saveFirebaseConfig(cfg);
+          },
+          onDisconnect: () => {
+            setFirebaseConfig(null);
+            saveFirebaseConfig(null);
+          },
+        }}
         onSaveKeys={(next) => {
           setKeys(next);
           saveProviderKeys(next);
-          showToast("API keys saved locally.");
           flushOfflineQueue();
         }}
         onSavePreferences={(next) => {
@@ -3593,55 +3807,11 @@ export function App() {
           setUiPrefs(next);
           saveUiPrefs(next);
         }}
-        onResetUiPrefs={() => {
-          const reset = resetUiPrefs();
-          setUiPrefs(reset);
-          showToast("Appearance & workspace reset to clean defaults.");
-        }}
+        onOpenPage={setActiveTab}
         onRerunSetupGuide={() => {
           resetOnboardingCompleted();
           setSettingsOpen(false);
           setShowOnboarding(true);
-        }}
-        onConnectFirebase={async (cfg) => {
-          setFirebaseConfig(cfg);
-          saveFirebaseConfig(cfg);
-        }}
-        onDisconnectFirebase={() => {
-          setFirebaseConfig(null);
-          saveFirebaseConfig(null);
-        }}
-        onGoogleSignIn={async () => {
-          await performGoogleSignIn();
-          showToast("Signed in to Firebase.");
-        }}
-        onEmailAuth={async (email, password, authMode) => {
-          if (!fbHandles) throw new Error("Firebase not initialized.");
-          if (authMode === "signup") {
-            await signUpWithEmail(fbHandles.auth, email, password);
-          } else {
-            await signInWithEmail(fbHandles.auth, email, password);
-          }
-          showToast("Signed in to Firebase.");
-        }}
-        onSignOut={async () => {
-          syncedUidRef.current = null;
-          setCloudSyncStatus("idle");
-          setCloudSyncError(null);
-          setCloudSessionCount(undefined);
-          if (fbHandles) await signOutFirebase(fbHandles.auth);
-          showToast("Signed out.");
-        }}
-        onMigrateLocalToCloud={async () => {
-          if (repo.mode !== "firebase") {
-            return {
-              uploadedSessions: 0,
-              uploadedSegments: 0,
-              cloudSessionCount: 0,
-              cloudSegmentCount: 0,
-            };
-          }
-          return syncLocalAndCloud(false);
         }}
       />
 
@@ -3664,8 +3834,19 @@ export function App() {
         onOpenSettings={(tab) => openSettings(tab ?? "providers")}
       />
 
+      {isRecording && micProblem && (
+        <div
+          role="alert"
+          className="fixed inset-x-3 top-16 z-50 mx-auto max-w-[520px] rounded-xl border border-[var(--accent-record)]/50 bg-[#241210] px-4 py-3 text-[13px] leading-snug text-[var(--ink-primary)] shadow-[0_18px_48px_rgba(0,0,0,0.78)]"
+        >
+          {micProblem === "muted"
+            ? "Fennec can't hear anything right now. A call or another app is using the microphone. For calls, turn on speakerphone and record with another device."
+            : "The microphone is busy in another app. Fennec keeps trying and will record as soon as it is free."}
+        </div>
+      )}
+
       {toast && (
-        <div className="hardware-dock animate-toast-in fixed top-14 right-4 z-50 rounded-lg px-3.5 py-2 font-mono-tech text-[11px] text-[var(--ink-primary)] md:top-4 md:right-5">
+        <div className="hardware-dock animate-toast-in fixed top-14 right-4 z-50 rounded-lg px-3.5 py-2 font-mono-tech text-[11px] text-[var(--ink-primary)] md:top-16 md:right-5">
           {toast}
         </div>
       )}

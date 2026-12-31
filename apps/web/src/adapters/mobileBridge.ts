@@ -1,4 +1,4 @@
-import type { AudioLevels, FirebaseWebConfig, GoogleCredentialTokens, PendingAudioChunk } from "@voicelog/core";
+import type { AudioLevels, FirebaseWebConfig, GoogleCredentialTokens, PendingAudioChunk, ScriptMode } from "@voicelog/core";
 
 export type MobileMicRoutingMode = "auto_bluetooth_and_room" | "room_all_mics" | "call_speaker";
 
@@ -42,6 +42,15 @@ export interface NativeBackgroundConfig {
   } | null;
 }
 
+export interface PhoneDictation {
+  text: string;
+  at: number;
+  seconds: number;
+  provider: "gemini" | "groq";
+  scriptMode: ScriptMode;
+  polishedByGroq: boolean;
+}
+
 interface CapacitorPluginHandle {
   startRecording(opts: {
     sessionId: string;
@@ -64,13 +73,29 @@ interface CapacitorPluginHandle {
     endedAt: number;
     durationSec: number;
   }): Promise<void>;
-  triggerBackgroundSync(): Promise<{ nativeActive: boolean; pendingCount: number }>;
-  drainCompletedResults(): Promise<{ results: NativeCompletedChunkResult[] }>;
+  triggerBackgroundSync(opts: { retryNow: boolean }): Promise<{ nativeActive: boolean; pendingCount: number }>;
+  listCompletedResults(): Promise<{ results: NativeCompletedChunkResult[] }>;
+  ackCompletedResult(opts: { chunkId: string }): Promise<void>;
   getAudioDeviceStatus(): Promise<MobileAudioDeviceStatus>;
   listPendingChunks(): Promise<{ chunks: PendingAudioChunk[] }>;
   readChunkAudioBase64(opts: { chunkId: string }): Promise<{ base64: string }>;
   completeChunk(opts: { chunkId: string; deleteAudio: boolean }): Promise<void>;
   failChunk(opts: { chunkId: string; error: string }): Promise<void>;
+  saveDownloadPart(opts: {
+    name: string;
+    mimeType: string;
+    base64: string;
+    id?: string;
+    last: boolean;
+  }): Promise<{ id: string; name: string }>;
+  compressAudio(opts: { base64: string }): Promise<{ base64: string }>;
+  checkUpdate(): Promise<{ version?: string | null }>;
+  voiceTypingStatus(): Promise<{ on: boolean }>;
+  turnOnVoiceTyping(): Promise<void>;
+  turnOffVoiceTyping(): Promise<void>;
+  listDictations(): Promise<{ json: string }>;
+  ackDictations(opts: { upTo: number }): Promise<void>;
+  installUpdate(): Promise<{ needsPermission: boolean }>;
   consumeBootstrapConfig(): Promise<{ json: string | null }>;
   signInWithGoogleViaBrowser(opts: { firebaseConfigJson: string }): Promise<GoogleCredentialTokens>;
   isRecordingActive(): Promise<{ active: boolean; sessionId: string | null }>;
@@ -163,25 +188,31 @@ export const mobileBridge = {
       .catch(() => {});
   },
 
-  async triggerBackgroundSync(): Promise<{ nativeActive: boolean; pendingCount: number }> {
+  /** `retryNow` skips the waiting time of parts that failed earlier. */
+  async triggerBackgroundSync(retryNow = false): Promise<{ nativeActive: boolean; pendingCount: number }> {
     const plugin = getNativePlugin();
     if (!plugin) return { nativeActive: false, pendingCount: 0 };
     try {
-      return await plugin.triggerBackgroundSync();
+      return await plugin.triggerBackgroundSync({ retryNow });
     } catch {
       return { nativeActive: false, pendingCount: 0 };
     }
   },
 
-  async drainCompletedResults(): Promise<NativeCompletedChunkResult[]> {
+  /** Finished parts stay on the phone until `ackCompletedResult`, so nothing is lost midway. */
+  async listCompletedResults(): Promise<NativeCompletedChunkResult[]> {
     const plugin = getNativePlugin();
     if (!plugin) return [];
     try {
-      const res = await plugin.drainCompletedResults();
+      const res = await plugin.listCompletedResults();
       return res?.results ?? [];
     } catch {
       return [];
     }
+  },
+
+  async ackCompletedResult(chunkId: string): Promise<void> {
+    await getNativePlugin()?.ackCompletedResult({ chunkId });
   },
 
   async onNativeChunkProcessed(
@@ -285,6 +316,59 @@ export const mobileBridge = {
     await plugin.failChunk({ chunkId, error });
   },
 
+  async saveDownloadPart(opts: {
+    name: string;
+    mimeType: string;
+    base64: string;
+    id?: string;
+    last: boolean;
+  }): Promise<{ id: string; name: string }> {
+    const plugin = getNativePlugin();
+    if (!plugin) throw new Error("Android native audio plugin not available.");
+    return plugin.saveDownloadPart(opts);
+  },
+
+  /** The floating button for voice typing in other apps. Older versions of the phone app lack it. */
+  async voiceTypingOn(): Promise<boolean> {
+    return Boolean((await getNativePlugin()?.voiceTypingStatus?.())?.on);
+  },
+
+  /** Opens the page in the phone's settings where it is turned on. */
+  async turnOnVoiceTyping(): Promise<void> {
+    await getNativePlugin()?.turnOnVoiceTyping();
+  },
+
+  async turnOffVoiceTyping(): Promise<void> {
+    await getNativePlugin()?.turnOffVoiceTyping();
+  },
+
+  /** What was dictated in other apps and is not saved yet. */
+  async listDictations(): Promise<PhoneDictation[]> {
+    const json = (await getNativePlugin()?.listDictations?.())?.json;
+    return json ? (JSON.parse(json) as PhoneDictation[]) : [];
+  },
+
+  async ackDictations(upTo: number): Promise<void> {
+    await getNativePlugin()?.ackDictations({ upTo });
+  },
+
+  /** Downloads a newer version if there is one. Returns its number once it can be installed. */
+  async checkUpdate(): Promise<string | null> {
+    return (await getNativePlugin()?.checkUpdate())?.version ?? null;
+  },
+
+  async installUpdate(): Promise<{ needsPermission: boolean }> {
+    const plugin = getNativePlugin();
+    if (!plugin) throw new Error("Android native audio plugin not available.");
+    return plugin.installUpdate();
+  },
+
+  async compressAudio(base64: string): Promise<string> {
+    const plugin = getNativePlugin();
+    if (!plugin) throw new Error("Android native audio plugin not available.");
+    return (await plugin.compressAudio({ base64 })).base64;
+  },
+
   async consumeBootstrapConfig(): Promise<string | null> {
     const plugin = getNativePlugin();
     if (!plugin) return null;
@@ -341,6 +425,18 @@ export const mobileBridge = {
     if (!plugin) return () => {};
     const handle = await plugin.addListener("recordingStopped", (p) => {
       if (typeof p.sessionId === "string") cb(p.sessionId);
+    });
+    return () => {
+      handle.remove().catch(() => {});
+    };
+  },
+
+  /** "busy": the microphone cannot be opened. "muted": Android hands us silence. "": all fine. */
+  async onMicProblem(cb: (problem: "" | "busy" | "muted") => void): Promise<() => void> {
+    const plugin = getNativePlugin();
+    if (!plugin) return () => {};
+    const handle = await plugin.addListener("micProblem", (p) => {
+      cb(p.problem === "busy" || p.problem === "muted" ? p.problem : "");
     });
     return () => {
       handle.remove().catch(() => {});

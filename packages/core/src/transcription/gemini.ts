@@ -55,6 +55,8 @@ export async function callGeminiGenerateContent(opts: {
   responseSchema?: Record<string, unknown>;
   temperature?: number;
   disableThinking?: boolean;
+  /** How long the model may think. Left out, it decides itself. */
+  thinkingLevel?: "LOW" | "MEDIUM" | "HIGH";
   maxOutputTokens?: number;
   timeoutMs?: number;
   fetchImpl?: typeof fetch;
@@ -68,7 +70,9 @@ export async function callGeminiGenerateContent(opts: {
 
   const candidates: Array<Record<string, unknown> | null> = opts.disableThinking
     ? buildThinkingConfigCandidates(opts.model)
-    : [null];
+    : opts.thinkingLevel
+      ? [{ thinkingLevel: opts.thinkingLevel }, null]
+      : [null];
 
   const makeBody = (thinkingCfg: Record<string, unknown> | null): Record<string, unknown> => {
     const generationConfig: Record<string, unknown> = {

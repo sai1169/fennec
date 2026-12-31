@@ -15,6 +15,11 @@ apps/mobile/android/capacitor-cordova-android-plugins/
 apps/mobile/android/app/src/main/assets/public/
 firebase/public/assets/
 firebase/public/downloads/*.zip
+firebase/public/login.json
+firebase/public/updates.json
+firebase/public/updates/
+firebase/members.local.json
+firebase/*.deploy.*
 releases/*.dmg
 releases/*.exe
 releases/*.apk

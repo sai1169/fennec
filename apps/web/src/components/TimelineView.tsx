@@ -6,6 +6,9 @@ import {
   ChevronLeft,
   Copy,
   Download,
+  FileText,
+  FolderOpen,
+  Package,
   Loader2,
   Pause,
   Play,
@@ -13,30 +16,35 @@ import {
   RefreshCw,
   Send,
   Sparkles,
-  Square,
-  Tag,
   Trash2,
   Volume2,
   WifiOff,
   X,
 } from "lucide-react";
+import { TRANSCRIPT_BLOCK_SIZE, TranscriptBlock } from "./TranscriptBlock";
 import {
+  containsIndicScript,
   formatSessionMarkdown,
   type AudioLevels,
-  type LiveStreamStatus,
   type RecordingSession,
   type SummaryDetailLevel,
   type TranscriptSegment,
   type WordTiming,
 } from "@voicelog/core";
 import {
+  buildMeetingChunksZip,
   buildUnifiedPlayableMeetingAudio,
+  getAudioStorageStats,
   listMeetingAudioChunks,
   originalSecToPlaybackSec,
   playbackSecToOriginalSec,
   type AudioPlaybackTrack,
+  type AudioStorageStats,
   type StitchedMeetingAudio,
 } from "../adapters/meetingAudioStore";
+import { getFirstVersion } from "../adapters/firstVersions";
+import { fileSlug, saveFile, type SavedFile } from "../adapters/saveFile";
+import { desktopBridge } from "../adapters/desktopBridge";
 import {
   HoldToConfirmButton,
   LiquidHeartButton,
@@ -58,8 +66,6 @@ interface TimelineViewProps {
   isRecordingThisSession?: boolean;
   isPausedThisSession?: boolean;
   isRecordingAny?: boolean;
-  liveStreamActive?: boolean;
-  liveStreamStatus?: LiveStreamStatus;
   liveInterimText?: string;
   elapsedSec?: number;
   levels?: AudioLevels;
@@ -71,13 +77,15 @@ interface TimelineViewProps {
   transcribeError?: string | null;
   scriptMode: string;
   chunkDurationSec: number;
+  /** Changes whenever an audio upload finishes, so the saved/cloud counts stay current. */
+  audioUploadsPending?: number;
+  /** Rewrites lines saved in another script. Absent when the user chose to keep original scripts. */
+  onRomanizeLines?: (lines: TranscriptSegment[]) => Promise<void>;
   onEnsureSessionAudio?: (sessionId: string) => Promise<number>;
   onSelectSession?: (sessionId: string) => void;
   onBackToHome?: () => void;
   onOpenSessionsList?: () => void;
-  onPauseRecording?: () => void;
   onResumeSession?: (session: RecordingSession) => void;
-  onStopRecording?: () => void;
   onRunMeetingAction?: (
     session: RecordingSession,
     segments: TranscriptSegment[],
@@ -94,6 +102,10 @@ interface TimelineViewProps {
     detailLevel?: SummaryDetailLevel
   ) => Promise<void>;
   isSummarizingId: string | null;
+  /** How much of the final transcript is done, 0 to 1. Null when it is not running. */
+  checkShare: number | null;
+  onCheckMeeting: (sessionId: string) => void;
+  onRestoreLive: (sessionId: string) => void;
   summarizingMode?: SummaryDetailLevel | null;
 }
 
@@ -178,13 +190,10 @@ function parseTimestampToSec(ts: string): number | null {
   return Number(m[1]) * 60 + Number(m[2]);
 }
 
-function downloadBlob(filename: string, blob: Blob): void {
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = filename;
-  a.click();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+function formatBytes(bytes: number): string {
+  if (bytes >= 1_000_000_000) return `${(bytes / 1_000_000_000).toFixed(1)} GB`;
+  if (bytes >= 1_000_000) return `${Math.round(bytes / 1_000_000)} MB`;
+  return `${Math.max(1, Math.round(bytes / 1000))} KB`;
 }
 
 function getBaseSpeakerLabel(seg: TranscriptSegment): string {
@@ -261,7 +270,6 @@ interface TranscriptBubbleRowProps {
   sessionStartedAt: number;
   baseSpeaker: string;
   displaySpeaker: string;
-  hasSeparateChannels: boolean;
   hasAudio: boolean;
   isActiveBubble: boolean;
   /** Live original meeting second ONLY when isActiveBubble is true; -1 for all inactive bubbles (zero re-renders!). */
@@ -286,7 +294,6 @@ const TranscriptBubbleRow = memo(function TranscriptBubbleRow({
   sessionStartedAt,
   baseSpeaker,
   displaySpeaker,
-  hasSeparateChannels,
   hasAudio,
   isActiveBubble,
   activeTimeSec,
@@ -329,7 +336,7 @@ const TranscriptBubbleRow = memo(function TranscriptBubbleRow({
   return (
     <div
       ref={(node) => onRegisterRef(seg.id, node)}
-      className="group [content-visibility:auto]"
+      className="group"
     >
       {/* Speaker Label + Channel Tag + Fitts's-Law Play Button + Local Clock Time */}
       <div className="mb-1 flex items-center justify-between gap-2 px-1">
@@ -344,12 +351,6 @@ const TranscriptBubbleRow = memo(function TranscriptBubbleRow({
           >
             {displaySpeaker}
           </button>
-
-          {hasSeparateChannels && (seg.speaker === "me" || seg.speaker === "others") && (
-            <span className="rounded bg-white/[0.05] px-1.5 py-0.5 text-[9.5px] text-[var(--ink-muted)]">
-              {seg.speaker === "me" ? "Mic" : "System"}
-            </span>
-          )}
 
           {hasAudio && (
             <button
@@ -388,7 +389,7 @@ const TranscriptBubbleRow = memo(function TranscriptBubbleRow({
 
         {/* Quiet Hover Actions */}
         {!isEditing && (
-          <div className="flex items-center gap-1 text-[11px] text-[var(--ink-muted)] opacity-0 transition-opacity group-hover:opacity-100">
+          <div className="flex items-center gap-1 text-[11px] text-[var(--ink-muted)] pointer-events-none opacity-0 transition-opacity group-hover:pointer-events-auto group-hover:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100">
             <button
               type="button"
               onClick={() => onCopyLine(seg.id, seg.text)}
@@ -413,6 +414,7 @@ const TranscriptBubbleRow = memo(function TranscriptBubbleRow({
               onClick={() => onDeleteLine(seg.sessionId, seg.id)}
               className="rounded-md px-1.5 py-1 hover:bg-white/[0.07] hover:text-[var(--accent-record)]"
               title="Delete line"
+              aria-label="Delete line"
             >
               ×
             </button>
@@ -450,10 +452,8 @@ const TranscriptBubbleRow = memo(function TranscriptBubbleRow({
       ) : (
         <div
           onDoubleClick={() => onStartEdit(seg.id, seg.text)}
-          className={`inline-block max-w-[650px] rounded-2xl border px-4 py-2.5 text-[14.5px] leading-[1.65] transition-colors ${
-            isActiveBubble
-              ? "border-[var(--accent-brass)]/45 bg-white/[0.08] text-[var(--ink-primary)] shadow-[inset_0_1px_0_rgba(255,250,240,0.08),0_8px_24px_rgba(0,0,0,0.32)]"
-              : "border-transparent bg-white/[0.04] text-[var(--ink-body)] hover:bg-white/[0.055]"
+          className={`-mx-2 max-w-[660px] rounded-xl px-3 py-1 text-[15px] leading-[1.65] transition-colors ${
+            isActiveBubble ? "bg-white/[0.07] text-[var(--ink-primary)]" : "text-[var(--ink-body)]"
           }`}
           title={
             hasAudio
@@ -512,8 +512,6 @@ export const TimelineView = memo(function TimelineView({
   isRecordingThisSession = false,
   isPausedThisSession = false,
   isRecordingAny = false,
-  liveStreamActive = false,
-  liveStreamStatus = "idle",
   liveInterimText = "",
   elapsedSec = 0,
   pendingChunks = 0,
@@ -522,13 +520,13 @@ export const TimelineView = memo(function TimelineView({
   queueEtaSec = 0,
   transcribeStepLabel = null,
   transcribeError = null,
+  audioUploadsPending = 0,
+  onRomanizeLines,
   onEnsureSessionAudio,
   onSelectSession,
   onBackToHome,
   onOpenSessionsList,
-  onPauseRecording,
   onResumeSession,
-  onStopRecording,
   onRunMeetingAction,
   onRetryQueue,
   onUpdateSession,
@@ -537,6 +535,9 @@ export const TimelineView = memo(function TimelineView({
   onDeleteSegment,
   onSummarizeSession,
   isSummarizingId,
+  checkShare,
+  onCheckMeeting,
+  onRestoreLive,
   summarizingMode = null,
 }: TimelineViewProps) {
   const [activeTab, setActiveTab] = useState<MeetingTab>("transcript");
@@ -580,11 +581,19 @@ export const TimelineView = memo(function TimelineView({
   const [audioTime, setAudioTime] = useState(0);
   const [audioDuration, setAudioDuration] = useState(0);
   const [downloadingCloudAudio, setDownloadingCloudAudio] = useState(false);
+  const [audioLoadError, setAudioLoadError] = useState<string | null>(null);
+  const [downloadMenuOpen, setDownloadMenuOpen] = useState(false);
+  const [downloadLabel, setDownloadLabel] = useState<string | null>(null);
+  const [downloadNote, setDownloadNote] = useState<{ ok: boolean; text: string; file?: SavedFile } | null>(null);
+  const [audioStats, setAudioStats] = useState<AudioStorageStats | null>(null);
+  const downloadMenuRef = useRef<HTMLDivElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const pendingSeekSecRef = useRef<number | null>(null);
   const pendingOriginalSeekRef = useRef<number | null>(null);
   const bubbleRefsMap = useRef<Map<string, HTMLDivElement>>(new Map());
   const transcriptEndRef = useRef<HTMLDivElement | null>(null);
+  const lastManualScrollRef = useRef(0);
+  const [isRomanizing, setIsRomanizing] = useState(false);
   const audioUrl = audioUrls[activeAudioIdx] ?? null;
 
   // Reset per-meeting local UI state when switching meetings
@@ -597,12 +606,43 @@ export const TimelineView = memo(function TimelineView({
     setActionError(null);
     setAskInput("");
     setShowAudioDeck(false);
+    setDownloadMenuOpen(false);
+    setDownloadNote(null);
     setNotesDraft(session?.notes ?? "");
     setNotesSaveState("idle");
     if (isRecordingThisSession) {
       setActiveTab("transcript");
     }
   }, [session?.id]);
+
+  // How much of this meeting's audio is on this device, and how much has reached the cloud
+  useEffect(() => {
+    if (!session?.id) {
+      setAudioStats(null);
+      return;
+    }
+    let cancelled = false;
+    getAudioStorageStats(session.id)
+      .then((st) => !cancelled && setAudioStats(st))
+      .catch(() => !cancelled && setAudioStats(null));
+    return () => {
+      cancelled = true;
+    };
+  }, [session?.id, session?.segmentCount, stitchedAudio, audioUploadsPending, downloadMenuOpen]);
+
+  useEffect(() => {
+    if (!downloadMenuOpen) return;
+    const onDown = (e: PointerEvent) => {
+      if (!downloadMenuRef.current?.contains(e.target as Node)) setDownloadMenuOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => e.key === "Escape" && setDownloadMenuOpen(false);
+    window.addEventListener("pointerdown", onDown);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("pointerdown", onDown);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [downloadMenuOpen]);
 
   // Keep notes synced if updated from another device while idle
   useEffect(() => {
@@ -630,6 +670,7 @@ export const TimelineView = memo(function TimelineView({
     let createdUrls: string[] = [];
 
     const loadAudio = async () => {
+      setAudioLoadError(null);
       let chunks = await listMeetingAudioChunks(session.id);
       if (cancelled) return;
 
@@ -640,8 +681,12 @@ export const TimelineView = memo(function TimelineView({
           if (!cancelled && downloaded > 0) {
             chunks = await listMeetingAudioChunks(session.id);
           }
-        } catch {
-          // non-fatal
+        } catch (err) {
+          if (!cancelled) {
+            setAudioLoadError(
+              `Could not get this recording from the cloud: ${err instanceof Error ? err.message : String(err)}`
+            );
+          }
         } finally {
           if (!cancelled) setDownloadingCloudAudio(false);
         }
@@ -696,7 +741,11 @@ export const TimelineView = memo(function TimelineView({
       }
     };
 
-    void loadAudio();
+    loadAudio().catch((err) => {
+      if (!cancelled) {
+        setAudioLoadError(`Could not open the audio: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    });
 
     return () => {
       cancelled = true;
@@ -768,6 +817,21 @@ export const TimelineView = memo(function TimelineView({
     return session?.speakerMap?.[base]?.trim() || base;
   };
 
+  const isFinal = segments.some((l) => l.id.includes("-final-"));
+  const [hasFirstVersion, setHasFirstVersion] = useState(false);
+  useEffect(() => {
+    let current = true;
+    setHasFirstVersion(false);
+    if (session?.id && isFinal) {
+      void getFirstVersion(session.id)
+        .then((v) => current && setHasFirstVersion(Boolean(v)))
+        .catch(() => {});
+    }
+    return () => {
+      current = false;
+    };
+  }, [session?.id, isFinal]);
+
   const uniqueSpeakers = useMemo(() => {
     const seen = new Map<string, string>();
     for (const seg of segments) {
@@ -809,6 +873,19 @@ export const TimelineView = memo(function TimelineView({
     return map;
   }, [visibleSegments]);
 
+  const unromanizedLines = useMemo(
+    () => (onRomanizeLines ? segments.filter((seg) => containsIndicScript(seg.text)) : []),
+    [segments, onRomanizeLines]
+  );
+
+  const transcriptBlocks = useMemo(() => {
+    const blocks: TranscriptSegment[][] = [];
+    for (let i = 0; i < visibleSegments.length; i += TRANSCRIPT_BLOCK_SIZE) {
+      blocks.push(visibleSegments.slice(i, i + TRANSCRIPT_BLOCK_SIZE));
+    }
+    return blocks;
+  }, [visibleSegments]);
+
   const registerBubbleRef = useCallback((id: string, node: HTMLDivElement | null) => {
     if (node) bubbleRefsMap.current.set(id, node);
     else bubbleRefsMap.current.delete(id);
@@ -827,13 +904,6 @@ export const TimelineView = memo(function TimelineView({
   const handleCancelEditSeg = useCallback(() => {
     setEditingSegId(null);
   }, []);
-
-  const hasSeparateChannels = useMemo(() => {
-    if (stitchedAudio?.hasDualChannels) return true;
-    const hasMeSeg = segments.some((s) => s.speaker === "me");
-    const hasOthersSeg = segments.some((s) => s.speaker === "others");
-    return hasMeSeg && hasOthersSeg;
-  }, [stitchedAudio?.hasDualChannels, segments]);
 
   const activePlayingSegmentId = useMemo(() => {
     if (!isPlaying || !stitchedAudio) return null;
@@ -861,9 +931,12 @@ export const TimelineView = memo(function TimelineView({
     if (!isPlaying || !activePlayingSegmentId || activeTab !== "transcript") return;
     const el = bubbleRefsMap.current.get(activePlayingSegmentId);
     if (!el) return;
+    // Let someone who just scrolled away read in peace for a few seconds
+    if (Date.now() - lastManualScrollRef.current < 6000) return;
     const rect = el.getBoundingClientRect();
     if (rect.top < 110 || rect.bottom > window.innerHeight - 160) {
-      el.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      const far = Math.abs(rect.top) > window.innerHeight * 2;
+      el.scrollIntoView({ behavior: far ? "auto" : "smooth", block: "center" });
     }
   }, [activePlayingSegmentId, isPlaying, activeTab]);
 
@@ -1089,31 +1162,73 @@ export const TimelineView = memo(function TimelineView({
     }
   };
 
-  const handleExportSession = () => {
-    if (!session) return;
-    const md = formatSessionMarkdown(session, segments);
-    const slug = session.title
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, "-")
-      .replace(/^-|-$/g, "")
-      .slice(0, 48);
-    downloadBlob(
-      `${dayKey(session.startedAt)}-${slug || session.id}.md`,
-      new Blob([md], { type: "text/markdown;charset=utf-8" })
-    );
+  const fileBase = session
+    ? `${dayKey(session.startedAt)}-${fileSlug(session.title, session.id)}`
+    : "meeting";
+
+  const runDownload = async (
+    label: string,
+    build: (progress: (fraction: number) => void) => Promise<{ name: string; blob: Blob }>
+  ) => {
+    if (downloadLabel) return;
+    setDownloadMenuOpen(false);
+    setDownloadNote(null);
+    setDownloadLabel(label);
+    try {
+      const { name, blob } = await build((f) => setDownloadLabel(`${label} ${Math.round(f * 100)}%`));
+      setDownloadLabel("Saving file…");
+      const file = await saveFile(name, blob);
+      const saved = file.path?.split(/[\\/]/).pop() ?? file.name ?? name;
+      setDownloadNote({ ok: true, text: `Saved to ${file.where}: ${saved}`, file });
+    } catch (err) {
+      setDownloadNote({
+        ok: false,
+        text: `Download failed: ${err instanceof Error ? err.message : String(err)}`,
+      });
+    } finally {
+      setDownloadLabel(null);
+    }
   };
 
+  const loadChunksForDownload = async () => {
+    let chunks = await listMeetingAudioChunks(session!.id);
+    if (chunks.length === 0 && cloudConnected && isOnline && onEnsureSessionAudio) {
+      await onEnsureSessionAudio(session!.id);
+      chunks = await listMeetingAudioChunks(session!.id);
+    }
+    if (chunks.length === 0) throw new Error("no audio is saved for this meeting.");
+    return chunks;
+  };
+
+  const handleExportSession = () => {
+    if (!session) return;
+    void runDownload("Saving notes…", async () => ({
+      name: `${fileBase}.md`,
+      blob: new Blob([formatSessionMarkdown(session, segments)], { type: "text/markdown;charset=utf-8" }),
+    }));
+  };
+
+  /** One continuous file with every part of the meeting and both sides of the call. */
   const handleDownloadAudio = () => {
-    if (!session || !stitchedAudio) return;
-    const slug = session.title
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, "-")
-      .replace(/^-|-$/g, "")
-      .slice(0, 48);
-    downloadBlob(
-      `${dayKey(session.startedAt)}-${slug || session.id}.${stitchedAudio.extension}`,
-      stitchedAudio.blob
-    );
+    if (!session) return;
+    void runDownload("Preparing audio…", async (progress) => {
+      const audio = await buildUnifiedPlayableMeetingAudio(await loadChunksForDownload(), "mix", {
+        fullQuality: true,
+        onProgress: progress,
+      });
+      if (!audio || audio.segmentBlobs) {
+        throw new Error("this browser can't join the audio. Use “Audio parts” instead.");
+      }
+      return { name: `${fileBase}.${audio.extension}`, blob: audio.blob };
+    });
+  };
+
+  const handleDownloadChunks = () => {
+    if (!session) return;
+    void runDownload("Packing audio parts…", async () => ({
+      name: `${fileBase}-audio-parts.zip`,
+      blob: buildMeetingChunksZip(await loadChunksForDownload(), session.startedAt),
+    }));
   };
 
   if (!session) {
@@ -1142,6 +1257,8 @@ export const TimelineView = memo(function TimelineView({
       </div>
     );
   }
+
+  const hasSavedAudio = Boolean(audioStats?.chunks) || (Boolean(session.audioStored) && cloudConnected);
 
   const displayDurationMin =
     isRecordingThisSession || isPausedThisSession
@@ -1189,13 +1306,13 @@ export const TimelineView = memo(function TimelineView({
       )}
 
       {/* Calm Minimal Top Bar */}
-      <div className="relative flex h-[52px] shrink-0 items-center justify-between gap-2 px-4 sm:px-8">
+      <div className="relative flex h-[52px] shrink-0 items-center justify-between gap-1.5 px-3 sm:gap-2 sm:px-8">
         <div className="flex items-center gap-2">
           {onBackToHome && (
             <button
               type="button"
               onClick={onBackToHome}
-              className="flex h-8 w-8 items-center justify-center rounded-lg border border-[var(--hairline)] bg-white/[0.03] text-[var(--ink-secondary)] transition hover:border-[var(--hairline-strong)] hover:text-[var(--ink-primary)]"
+              className="flex h-9 w-9 items-center justify-center rounded-lg text-[var(--ink-secondary)] transition hover:bg-white/[0.06] hover:text-[var(--ink-primary)] md:hidden"
               title="Back to Home"
               aria-label="Back to Home"
             >
@@ -1209,9 +1326,9 @@ export const TimelineView = memo(function TimelineView({
                 if (onSelectSession) setPickerOpen((v) => !v);
                 else onOpenSessionsList?.();
               }}
-              className="inline-flex items-center gap-1 rounded-lg border border-[var(--hairline)] bg-white/[0.03] px-2.5 py-1 text-[11.5px] font-medium text-[var(--ink-secondary)] transition hover:text-[var(--ink-primary)] md:hidden"
+              className="inline-flex items-center gap-1 rounded-lg border border-[var(--hairline)] bg-white/[0.03] px-2.5 py-1 text-[11.5px] font-medium whitespace-nowrap text-[var(--ink-secondary)] transition hover:text-[var(--ink-primary)] md:hidden"
             >
-              <span>Meetings ({allSessions.length})</span>
+              <span>All ({allSessions.length})</span>
               <ChevronDown className="h-3 w-3" />
             </button>
           )}
@@ -1223,18 +1340,16 @@ export const TimelineView = memo(function TimelineView({
             <button
               type="button"
               onClick={() => setShowAudioDeck((v) => !v)}
-              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11.5px] transition ${
-                isPlaying || showAudioDeck
-                  ? "border-[var(--accent-brass)]/45 bg-[var(--accent-brass-soft)] text-[var(--ink-primary)]"
-                  : "border-[var(--hairline)] text-[var(--ink-secondary)] hover:border-[var(--hairline-strong)] hover:text-[var(--ink-primary)]"
+              className={`inline-flex h-9 items-center gap-2 rounded-lg px-2.5 text-[13px] transition hover:bg-white/[0.06] hover:text-[var(--ink-primary)] ${
+                isPlaying || showAudioDeck ? "text-[var(--ink-primary)]" : "text-[var(--ink-secondary)]"
               }`}
               title="Show / hide meeting audio player"
             >
-              <Volume2 className="h-3.5 w-3.5 text-[var(--accent-brass)]" />
+              <Volume2 className="h-4 w-4" />
               <span className="hidden sm:inline">
                 {isPlaying
                   ? formatWallClock(session.startedAt + currentOriginalTimeSec * 1000)
-                  : "Audio"}
+                  : "Listen"}
               </span>
             </button>
           )}
@@ -1250,24 +1365,123 @@ export const TimelineView = memo(function TimelineView({
             }}
           />
 
-          <button
-            type="button"
-            onClick={handleExportSession}
-            className="btn-tactile inline-flex h-8 items-center gap-1 rounded-lg border border-[var(--hairline)] px-2.5 text-[11.5px] text-[var(--ink-secondary)] hover:border-[var(--hairline-strong)] hover:text-[var(--ink-primary)]"
-            title="Download Markdown notes"
-          >
-            <Download className="h-3.5 w-3.5" />
-            <span className="hidden sm:inline">Export</span>
-          </button>
+          <div ref={downloadMenuRef} className="relative flex">
+            <button
+              type="button"
+              disabled={Boolean(downloadLabel)}
+              onClick={hasSavedAudio ? handleDownloadAudio : handleExportSession}
+              className="inline-flex h-9 items-center gap-2 rounded-l-lg pr-1.5 pl-2.5 text-[13px] text-[var(--ink-secondary)] transition hover:bg-white/[0.06] hover:text-[var(--ink-primary)] disabled:opacity-70"
+              title={hasSavedAudio ? "Download the full recording" : "Download notes and transcript"}
+              aria-label={hasSavedAudio ? "Download audio" : "Download notes"}
+            >
+              {downloadLabel ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent-brass)]" />
+              ) : (
+                <Download className="h-3.5 w-3.5" />
+              )}
+              <span className="hidden sm:inline">
+                {downloadLabel ?? (hasSavedAudio ? "Download audio" : "Download notes")}
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setDownloadMenuOpen((v) => !v)}
+              aria-label="More download options"
+              aria-expanded={downloadMenuOpen}
+              aria-haspopup="menu"
+              className="inline-flex h-9 w-6 items-center justify-center rounded-r-lg text-[var(--ink-muted)] transition hover:bg-white/[0.06] hover:text-[var(--ink-primary)]"
+            >
+              <ChevronDown className="h-3.5 w-3.5" />
+            </button>
+            {downloadMenuOpen && (
+              <div
+                role="menu"
+                className="absolute top-full right-0 z-40 mt-1.5 w-[290px] max-w-[calc(100vw-32px)] rounded-xl border border-[var(--hairline-strong)] bg-[#171614] p-1.5 shadow-[0_18px_50px_rgba(0,0,0,0.85)]"
+              >
+                {(
+                  [
+                    {
+                      key: "full",
+                      icon: Volume2,
+                      title: "Full recording",
+                      hint: "One file with everyone's voice",
+                      run: handleDownloadAudio,
+                      off: !hasSavedAudio,
+                    },
+                    {
+                      key: "parts",
+                      icon: Package,
+                      title: "Audio parts",
+                      hint: audioStats?.chunks
+                        ? `${audioStats.chunks} small files in a zip · ${formatBytes(audioStats.bytes)}`
+                        : "The original small files, zipped",
+                      run: handleDownloadChunks,
+                      off: !hasSavedAudio,
+                    },
+                    {
+                      key: "notes",
+                      icon: FileText,
+                      title: "Notes and transcript",
+                      hint: "Markdown text file",
+                      run: handleExportSession,
+                      off: false,
+                    },
+                  ] as const
+                ).map((o) => (
+                  <button
+                    key={o.key}
+                    type="button"
+                    role="menuitem"
+                    disabled={o.off || Boolean(downloadLabel)}
+                    onClick={o.run}
+                    className="flex w-full items-center gap-3 rounded-lg px-2.5 py-2 text-left transition hover:bg-white/[0.06] disabled:pointer-events-none disabled:opacity-40"
+                  >
+                    <o.icon className="h-4 w-4 shrink-0 text-[var(--accent-brass)]" />
+                    <span className="min-w-0">
+                      <span className="block text-[13px] text-[var(--ink-primary)]">{o.title}</span>
+                      <span className="block text-[11.5px] text-[var(--ink-muted)]">{o.hint}</span>
+                    </span>
+                  </button>
+                ))}
+                {isDesktop && hasSavedAudio && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setDownloadMenuOpen(false);
+                      desktopBridge.revealInFolder({ sessionId: session.id }).catch((err) =>
+                        setDownloadNote({ ok: false, text: String(err) })
+                      );
+                    }}
+                    className="flex w-full items-center gap-3 rounded-lg px-2.5 py-2 text-left text-[13px] text-[var(--ink-primary)] transition hover:bg-white/[0.06]"
+                  >
+                    <FolderOpen className="h-4 w-4 shrink-0 text-[var(--accent-brass)]" />
+                    Show saved audio files
+                  </button>
+                )}
+                <div className="mt-1 border-t border-[var(--hairline)] px-2.5 pt-2 pb-1 text-[11.5px] leading-snug text-[var(--ink-muted)]">
+                  {!audioStats || audioStats.chunks === 0
+                    ? hasSavedAudio
+                      ? "Audio is in the cloud, not on this device yet."
+                      : "No audio saved for this meeting."
+                    : !cloudConnected
+                      ? "Audio saved on this device. Sign in under Settings to back it up."
+                      : audioStats.uploaded >= audioStats.chunks
+                        ? "Audio saved on this device and in the cloud."
+                        : `Audio saved on this device. ${audioStats.uploaded} of ${audioStats.chunks} parts in the cloud so far.`}
+                </div>
+              </div>
+            )}
+          </div>
 
           <HoldToConfirmButton
             holdMs={650}
-            idleLabel="Delete"
-            holdingLabel="Hold…"
-            icon={<Trash2 className="h-3.5 w-3.5" />}
+            idleLabel=""
+            holdingLabel="Keep holding"
+            icon={<Trash2 className="h-4 w-4" />}
             onConfirm={() => onDeleteSession(session.id)}
-            title="Hold to delete this meeting"
-            className="inline-flex h-8 items-center gap-1 rounded-lg border border-[var(--hairline)] px-2.5 text-[11.5px] text-[var(--ink-muted)] hover:border-[var(--accent-record)]/45 hover:text-[var(--accent-record)]"
+            title="Delete this meeting"
+            className="inline-flex h-9 items-center gap-1 rounded-lg px-2.5 text-[13px] text-[var(--ink-muted)] hover:bg-white/[0.06] hover:text-[var(--accent-record)]"
           />
         </div>
 
@@ -1313,7 +1527,11 @@ export const TimelineView = memo(function TimelineView({
       </div>
 
       {/* Main Calm Scrollable Document Sheet */}
-      <div className="flex-1 overflow-y-auto px-5 pt-2 pb-44 sm:px-10 md:pb-32">
+      <div
+        className="flex-1 overflow-y-auto px-5 pt-2 pb-44 sm:px-10 md:pb-32"
+        onWheel={() => (lastManualScrollRef.current = Date.now())}
+        onTouchMove={() => (lastManualScrollRef.current = Date.now())}
+      >
         <article className="mx-auto max-w-[700px]">
           {/* Editorial Serif Title (Click to Rename) */}
           {editingTitle ? (
@@ -1361,37 +1579,37 @@ export const TimelineView = memo(function TimelineView({
           )}
 
           {/* Clean Wispr-Flow Pill Badges Row (Yesterday · 14m · + Add tag) */}
-          <div className="mt-3 flex flex-wrap items-center gap-2 text-[12px]">
-            <span className="rounded-lg border border-[var(--hairline)] bg-white/[0.03] px-2.5 py-0.5 text-[var(--ink-secondary)]">
+          <div className="mt-2.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[13px] text-[var(--ink-muted)]">
+            <span>
               {formatRelativeDay(session.startedAt)}
             </span>
 
             {isRecordingThisSession ? (
-              <span className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--accent-record)]/40 bg-[var(--accent-record-soft)] px-2.5 py-0.5 font-medium text-[var(--accent-record)]">
+              <span className="inline-flex items-center gap-1.5 text-[var(--accent-record)]">
                 <span className="animate-rec-led h-1.5 w-1.5 rounded-full bg-[var(--accent-record)]" />
                 Recording · {formatMmSs(elapsedSec)}
               </span>
             ) : isPausedThisSession ? (
-              <span className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--accent-brass)]/45 bg-[var(--accent-brass-soft)] px-2.5 py-0.5 font-medium text-[var(--accent-brass)]">
+              <span className="inline-flex items-center gap-1.5 text-[var(--accent-brass)]">
                 <span className="h-1.5 w-1.5 rounded-full bg-[var(--accent-brass)]" />
                 Paused · {formatMmSs(elapsedSec)}
               </span>
             ) : displayDurationMin ? (
-              <span className="rounded-lg border border-[var(--hairline)] bg-white/[0.03] px-2.5 py-0.5 text-[var(--ink-secondary)]">
+              <span>
                 {displayDurationMin} min
               </span>
             ) : null}
 
-            {session.tags.map((tag) => (
+            {session.tags.filter((tag) => tag !== "starred").map((tag) => (
               <span
                 key={tag}
-                className="group inline-flex items-center gap-1 rounded-lg border border-[var(--hairline)] bg-white/[0.025] px-2 py-0.5 text-[var(--ink-secondary)]"
+                className="group inline-flex items-center gap-1"
               >
                 <span>#{tag}</span>
                 <button
                   type="button"
                   onClick={() => handleRemoveTag(tag)}
-                  className="text-[var(--ink-muted)] opacity-60 hover:text-[var(--ink-primary)] hover:opacity-100"
+                  className="opacity-0 transition group-hover:opacity-100 hover:text-[var(--ink-primary)] focus:opacity-100"
                   aria-label={`Remove tag ${tag}`}
                 >
                   ×
@@ -1414,10 +1632,9 @@ export const TimelineView = memo(function TimelineView({
               <button
                 type="button"
                 onClick={() => setAddingTag(true)}
-                className="inline-flex items-center gap-1 rounded-lg border border-[var(--hairline)] px-2.5 py-0.5 text-[var(--ink-muted)] transition hover:border-[var(--hairline-strong)] hover:text-[var(--ink-secondary)]"
+                className="transition hover:text-[var(--ink-primary)]"
               >
-                <Tag className="h-3 w-3" />
-                <span>Add tag</span>
+                Add tag
               </button>
             )}
           </div>
@@ -1425,7 +1642,7 @@ export const TimelineView = memo(function TimelineView({
           {/* Clean 3-Tab Strip with Spring-Gliding Underline (Tab Pill Glide!) */}
           <div
             ref={tabStripRef}
-            className="relative mt-6 flex items-center gap-6 border-b border-[var(--hairline)] text-[13.5px]"
+            className="relative mt-6 flex items-center gap-6 border-b border-[var(--hairline)] text-[14.5px]"
           >
             <SlidingTabIndicator
               containerRef={tabStripRef}
@@ -1437,7 +1654,7 @@ export const TimelineView = memo(function TimelineView({
               [
                 {
                   id: "thoughts" as const,
-                  label: "My thoughts",
+                  label: "Notes",
                   dot: Boolean(session.notes?.trim()),
                 },
                 {
@@ -1447,7 +1664,7 @@ export const TimelineView = memo(function TimelineView({
                 },
                 {
                   id: "summary" as const,
-                  label: session.summary ? "Summary" : "+ Summary",
+                  label: "Summary",
                   dot: Boolean(session.summary),
                 },
               ] as const
@@ -1466,7 +1683,7 @@ export const TimelineView = memo(function TimelineView({
                       segments.length > 0 &&
                       isSummarizingId !== session.id
                     ) {
-                      onSummarizeSession(session, segments, "quick");
+                      onSummarizeSession(session, segments);
                     }
                   }}
                   className={`relative pb-2.5 transition-colors ${
@@ -1490,7 +1707,7 @@ export const TimelineView = memo(function TimelineView({
           </div>
 
           {/* Quiet Slim Progress Strip (ONLY while transcribing / offline / error — never overwhelming!) */}
-          {!isRecordingThisSession && (sessionPendingChunks > 0 || isSummarizingId === session.id) && (
+          {!isRecordingThisSession && (sessionPendingChunks > 0 || isSummarizingId === session.id || checkShare !== null) && (
             <div className="mt-4 rounded-xl border border-[var(--accent-brass)]/30 bg-[var(--accent-brass-soft)] px-3.5 py-2.5">
               <div className="flex items-center justify-between gap-2 text-[12px] text-[var(--ink-primary)]">
                 <div className="flex items-center gap-2">
@@ -1506,6 +1723,8 @@ export const TimelineView = memo(function TimelineView({
                         ? summarizingMode === "deep"
                           ? "Writing full meeting notes…"
                           : "Writing a crisp summary…"
+                        : checkShare !== null
+                          ? "Writing the final transcript from the whole recording…"
                         : transcribeStepLabel ||
                           `Writing transcript (${sessionPendingChunks} part${
                             sessionPendingChunks === 1 ? "" : "s"
@@ -1537,6 +1756,8 @@ export const TimelineView = memo(function TimelineView({
                       width: `${
                         isSummarizingId === session.id
                           ? 88
+                          : checkShare !== null
+                            ? Math.round(8 + checkShare * 80)
                           : Math.min(95, Math.max(14, queueProgressPct))
                       }%`,
                     }}
@@ -1569,6 +1790,46 @@ export const TimelineView = memo(function TimelineView({
             <div className="mt-4 flex items-center gap-2 rounded-xl border border-[var(--hairline)] bg-white/[0.02] px-3.5 py-2 text-[12px] text-[var(--ink-secondary)]">
               <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent-brass)]" />
               <span>Syncing audio recording from your other device…</span>
+            </div>
+          )}
+
+          {(downloadNote || audioLoadError) && (
+            <div
+              role="status"
+              className={`mt-4 flex items-center gap-2 rounded-xl border px-3.5 py-2 text-[12px] ${
+                downloadNote?.ok
+                  ? "border-[var(--hairline)] bg-white/[0.02] text-[var(--ink-secondary)]"
+                  : "border-[var(--accent-record)]/40 bg-[var(--accent-record)]/10 text-[var(--ink-primary)]"
+              }`}
+            >
+              {downloadNote?.ok ? (
+                <Check className="h-3.5 w-3.5 shrink-0 text-[#79B487]" />
+              ) : (
+                <AlertCircle className="h-3.5 w-3.5 shrink-0 text-[var(--accent-record)]" />
+              )}
+              <span className="min-w-0 flex-1 break-words">{downloadNote?.text ?? audioLoadError}</span>
+              {downloadNote?.file?.path && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    desktopBridge.revealInFolder({ path: downloadNote.file?.path }).catch(() => {})
+                  }
+                  className="shrink-0 text-[var(--accent-brass)] hover:underline"
+                >
+                  Show in folder
+                </button>
+              )}
+              <button
+                type="button"
+                aria-label="Dismiss"
+                onClick={() => {
+                  setDownloadNote(null);
+                  setAudioLoadError(null);
+                }}
+                className="shrink-0 text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
             </div>
           )}
 
@@ -1664,15 +1925,6 @@ export const TimelineView = memo(function TimelineView({
                   ))}
                 </div>
               )}
-
-              <button
-                type="button"
-                onClick={handleDownloadAudio}
-                className="rounded-md border border-[var(--hairline)] p-1 text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
-                title={`Download .${stitchedAudio.extension} audio`}
-              >
-                <Download className="h-3 w-3" />
-              </button>
             </div>
           )}
 
@@ -1693,7 +1945,7 @@ export const TimelineView = memo(function TimelineView({
                 value={notesDraft}
                 onChange={(e) => handleNotesChange(e.target.value)}
                 rows={12}
-                placeholder="Write your thoughts here — Fennec also includes these when you ask questions or draft follow-up emails…"
+                placeholder="Write anything. Fennec uses it in the summary too."
                 className="mt-3 w-full resize-y rounded-2xl border border-[var(--hairline)] bg-white/[0.025] p-4 text-[15px] leading-[1.7] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] outline-none focus:border-[var(--hairline-strong)]"
               />
             </section>
@@ -1730,6 +1982,32 @@ export const TimelineView = memo(function TimelineView({
                       {display}
                     </button>
                   ))}
+                </div>
+              )}
+
+              {!isRecordingThisSession && checkShare === null && sessionPendingChunks === 0 && segments.length > 0 && (
+                <div className="mb-4 flex items-center gap-4 text-[12.5px]">
+                  <button
+                    type="button"
+                    onClick={() => onCheckMeeting(session.id)}
+                    title="Listens to the whole recording again and writes it from there"
+                    className={
+                      isFinal
+                        ? "text-[var(--ink-muted)] transition hover:text-[var(--ink-secondary)]"
+                        : "rounded-full border border-[var(--hairline-strong)] px-3 py-1 text-[var(--ink-primary)] transition hover:bg-white/[0.05]"
+                    }
+                  >
+                    {isFinal ? "Write again" : "Improve transcript"}
+                  </button>
+                  {isFinal && hasFirstVersion && (
+                    <button
+                      type="button"
+                      onClick={() => onRestoreLive(session.id)}
+                      className="text-[var(--ink-muted)] transition hover:text-[var(--ink-secondary)]"
+                    >
+                      Go back to the live version
+                    </button>
+                  )}
                 </div>
               )}
 
@@ -1775,72 +2053,93 @@ export const TimelineView = memo(function TimelineView({
                 </form>
               )}
 
+              {onRomanizeLines && unromanizedLines.length > 0 && !isRecordingThisSession && (
+                <div className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--hairline-strong)] bg-white/[0.03] px-4 py-3 text-[13px] text-[var(--ink-secondary)]">
+                  <span>
+                    {unromanizedLines.length} {unromanizedLines.length === 1 ? "line is" : "lines are"} not in
+                    English letters.
+                  </span>
+                  <button
+                    type="button"
+                    disabled={isRomanizing}
+                    onClick={async () => {
+                      setIsRomanizing(true);
+                      try {
+                        await onRomanizeLines(unromanizedLines);
+                      } finally {
+                        setIsRomanizing(false);
+                      }
+                    }}
+                    className="rounded-lg bg-[#D99B52] px-3 py-1.5 text-[12px] font-semibold text-[#0D0C0B] disabled:opacity-60"
+                  >
+                    {isRomanizing ? "Converting…" : "Convert"}
+                  </button>
+                </div>
+              )}
+
               {/* Wispr-Flow Clean Speaker Bubbles */}
               <div className="space-y-4">
                 {visibleSegments.length === 0 && !liveInterimText ? (
                   <div className="py-16 text-center text-[14px] text-[var(--ink-secondary)]">
                     {isRecordingThisSession
-                      ? liveStreamActive
-                        ? liveStreamStatus === "live"
-                          ? "Listening live — words will appear here as you speak…"
-                          : "Connecting live microphone…"
-                        : "Listening — speaker bubbles appear within a few seconds as people speak…"
+                      ? "Listening. Words appear here as people talk."
                       : isPausedThisSession
-                        ? "Meeting is paused — press Resume below whenever you're ready to keep talking."
+                        ? "Paused."
                         : sessionPendingChunks > 0
-                          ? "Turning your recording into speaker bubbles…"
-                          : "No transcript lines yet. Press Resume below to add to this meeting."}
+                          ? "Writing the transcript…"
+                          : "Nothing was said yet."}
                   </div>
                 ) : (
-                  visibleSegments.map((seg) => {
-                    const baseSpeaker = getBaseSpeakerLabel(seg);
-                    const displaySpeaker = resolveDisplaySpeaker(seg);
-                    const isEditing = editingSegId === seg.id;
-                    const isActiveBubble = activePlayingSegmentId === seg.id;
-                    const words = resolvedWordsMap.get(seg.id) ?? [];
+                  transcriptBlocks.map((lines, blockIdx) => (
+                    <TranscriptBlock
+                      key={blockIdx}
+                      lineCount={lines.length}
+                      initiallyVisible={blockIdx === 0}
+                      pinned={lines.some((l) => l.id === activePlayingSegmentId || l.id === editingSegId)}
+                      render={() =>
+                        lines.map((seg) => {
+                          const baseSpeaker = getBaseSpeakerLabel(seg);
+                          const displaySpeaker = resolveDisplaySpeaker(seg);
+                          const isEditing = editingSegId === seg.id;
+                          const isActiveBubble = activePlayingSegmentId === seg.id;
+                          const words = resolvedWordsMap.get(seg.id) ?? [];
 
-                    return (
-                      <TranscriptBubbleRow
-                        key={seg.id}
-                        seg={seg}
-                        sessionStartedAt={session.startedAt}
-                        baseSpeaker={baseSpeaker}
-                        displaySpeaker={displaySpeaker}
-                        hasSeparateChannels={hasSeparateChannels}
-                        hasAudio={Boolean(stitchedAudio)}
-                        isActiveBubble={isActiveBubble}
-                        activeTimeSec={isActiveBubble ? currentOriginalTimeSec : -1}
-                        isEditing={isEditing}
-                        segDraft={isEditing ? segDraft : ""}
-                        isCopied={copiedId === seg.id}
-                        words={words}
-                        onRegisterRef={registerBubbleRef}
-                        onStartRenameSpeaker={handleStartRenameSpeaker}
-                        onPlayVoice={handlePlayExactVoice}
-                        onCopyLine={handleCopy}
-                        onStartEdit={handleStartEditSeg}
-                        onDraftChange={setSegDraft}
-                        onSaveEdit={handleSaveEditSeg}
-                        onCancelEdit={handleCancelEditSeg}
-                        onDeleteLine={onDeleteSegment}
-                      />
-                    );
-                  })
+                          return (
+                            <TranscriptBubbleRow
+                              key={seg.id}
+                              seg={seg}
+                              sessionStartedAt={session.startedAt}
+                              baseSpeaker={baseSpeaker}
+                              displaySpeaker={displaySpeaker}
+                              hasAudio={Boolean(stitchedAudio)}
+                              isActiveBubble={isActiveBubble}
+                              activeTimeSec={isActiveBubble ? currentOriginalTimeSec : -1}
+                              isEditing={isEditing}
+                              segDraft={isEditing ? segDraft : ""}
+                              isCopied={copiedId === seg.id}
+                              words={words}
+                              onRegisterRef={registerBubbleRef}
+                              onStartRenameSpeaker={handleStartRenameSpeaker}
+                              onPlayVoice={handlePlayExactVoice}
+                              onCopyLine={handleCopy}
+                              onStartEdit={handleStartEditSeg}
+                              onDraftChange={setSegDraft}
+                              onSaveEdit={handleSaveEditSeg}
+                              onCancelEdit={handleCancelEditSeg}
+                              onDeleteLine={onDeleteSegment}
+                            />
+                          );
+                        })
+                      }
+                    />
+                  ))
                 )}
 
                 {/* Live Interim Bubble (flows smoothly at the end of the transcript!) */}
-                {isRecordingThisSession && liveStreamActive && liveInterimText && (
-                  <div className="animate-disclosure-in">
-                    <div className="mb-1.5 flex items-center gap-2 px-1">
-                      <span className="animate-rec-led h-1.5 w-1.5 rounded-full bg-[var(--accent-brass)]" />
-                      <span className="text-[12px] font-medium text-[var(--accent-brass)]">
-                        Speaking now…
-                      </span>
-                    </div>
-                    <div className="inline-block max-w-[650px] rounded-2xl border border-[var(--accent-brass)]/25 bg-[var(--accent-brass-soft)] px-4 py-2.5 text-[14.5px] leading-[1.65] text-[var(--ink-primary)]/90">
-                      {liveInterimText}
-                    </div>
-                  </div>
+                {isRecordingThisSession && liveInterimText && (
+                  <p className="max-w-[650px] px-1 text-[15px] leading-[1.7] whitespace-pre-line text-[var(--ink-muted)]">
+                    {liveInterimText}
+                  </p>
                 )}
 
                 <div ref={transcriptEndRef} />
@@ -2218,7 +2517,7 @@ export const TimelineView = memo(function TimelineView({
                         }}
                         className="rounded-lg border border-[var(--hairline)] px-2 py-1 text-[11px] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
                       >
-                        Save to My thoughts
+                        Save to Notes
                       </button>
                     </>
                   )}
@@ -2267,71 +2566,17 @@ export const TimelineView = memo(function TimelineView({
           {/* Bottom Floating Bar: [◉ Resume / ⏸ Pause / ■ Stop] + [Ask anything… | Write a follow-up email] */}
           <div className="flex items-center gap-2">
             {/* Left Pause / Resume / Stop Pill(s) */}
-            {isRecordingThisSession ? (
-              <div className="flex shrink-0 items-center gap-1.5 rounded-full border border-[var(--hairline-strong)] bg-[#151412] p-1 shadow-[inset_0_1px_0_rgba(255,250,240,0.08),0_12px_32px_rgba(0,0,0,0.72)]">
-                {onPauseRecording && (
-                  <button
-                    type="button"
-                    onClick={onPauseRecording}
-                    className="btn-tactile inline-flex min-h-[36px] items-center gap-1.5 rounded-full px-3.5 py-1.5 text-[12.5px] font-medium text-[var(--ink-primary)] hover:bg-white/[0.08]"
-                    title="Pause recording (keep meeting open)"
-                  >
-                    <Pause className="h-3.5 w-3.5" />
-                    <span>Pause</span>
-                  </button>
-                )}
-                {onStopRecording && (
-                  <button
-                    type="button"
-                    onClick={onStopRecording}
-                    className="btn-tactile inline-flex min-h-[36px] items-center gap-1.5 rounded-full bg-[var(--accent-record)] px-4 py-1.5 text-[12.5px] font-semibold text-white hover:brightness-110"
-                    title="Stop recording & write summary"
-                  >
-                    <Square className="h-2.5 w-2.5 fill-current" />
-                    <span>Stop</span>
-                  </button>
-                )}
-              </div>
-            ) : isPausedThisSession ? (
-              <div className="flex shrink-0 items-center gap-1.5 rounded-full border border-[var(--hairline-strong)] bg-[#151412] p-1 shadow-[inset_0_1px_0_rgba(255,250,240,0.08),0_12px_32px_rgba(0,0,0,0.72)]">
-                {onResumeSession && (
-                  <button
-                    type="button"
-                    onClick={() => onResumeSession(session)}
-                    className="btn-tactile inline-flex min-h-[36px] items-center gap-2 rounded-full bg-[#79B487]/20 px-4 py-1.5 text-[12.5px] font-semibold text-[#A7E6B6] hover:bg-[#79B487]/30"
-                    title="Resume recording this meeting"
-                  >
-                    <span className="flex h-3.5 w-3.5 items-center justify-center rounded-full border-2 border-[#79B487]">
-                      <span className="h-1.5 w-1.5 rounded-full bg-[#79B487]" />
-                    </span>
-                    <span>Resume</span>
-                  </button>
-                )}
-                {onStopRecording && (
-                  <button
-                    type="button"
-                    onClick={onStopRecording}
-                    className="btn-tactile inline-flex min-h-[36px] items-center gap-1.5 rounded-full px-3.5 py-1.5 text-[12px] font-medium text-[var(--ink-secondary)] hover:bg-white/[0.08] hover:text-[var(--ink-primary)]"
-                    title="Finish meeting & summarize"
-                  >
-                    <Square className="h-2.5 w-2.5 fill-current" />
-                    <span>Finish</span>
-                  </button>
-                )}
-              </div>
-            ) : (
+            {isRecordingThisSession || isPausedThisSession ? null : (
               onResumeSession && (
                 <button
                   type="button"
                   disabled={isRecordingAny}
                   onClick={() => onResumeSession(session)}
-                  className="btn-tactile inline-flex min-h-[44px] shrink-0 items-center gap-2 rounded-full border border-[var(--hairline-strong)] bg-[#151412] px-4 py-2 text-[13px] font-medium text-[var(--ink-primary)] shadow-[inset_0_1px_0_rgba(255,250,240,0.08),0_12px_32px_rgba(0,0,0,0.72)] hover:border-[#79B487]/55 hover:bg-[#1B1A17] disabled:opacity-45"
+                  className="inline-flex h-12 shrink-0 items-center gap-2.5 rounded-full bg-[#24221F] px-5 text-[14px] font-medium text-[var(--ink-primary)] shadow-[0_8px_28px_rgba(0,0,0,0.6)] transition hover:bg-[#2D2A26] disabled:opacity-45"
                   title="Resume recording and append to this meeting"
                 >
-                  <span className="flex h-4 w-4 items-center justify-center rounded-full border-2 border-[#79B487]">
-                    <span className="h-1.5 w-1.5 rounded-full bg-[#79B487]" />
-                  </span>
-                  <span>Resume</span>
+                  <span className="h-2.5 w-2.5 rounded-full bg-[var(--accent-record)]" />
+                  <span>Continue</span>
                 </button>
               )
             )}
@@ -2345,15 +2590,15 @@ export const TimelineView = memo(function TimelineView({
                     handleTriggerAction(askInput.trim(), askInput.trim());
                   }
                 }}
-                className="flex min-h-[44px] min-w-0 flex-1 items-center gap-1.5 rounded-full border border-[var(--hairline-strong)] bg-[#151412] py-1.5 pr-1.5 pl-4 shadow-[inset_0_1px_0_rgba(255,250,240,0.08),0_12px_32px_rgba(0,0,0,0.72)] focus-within:border-[var(--accent-brass)]/55"
+                className="flex h-12 min-w-0 flex-1 items-center gap-1.5 rounded-full bg-[#24221F] pr-2 pl-5 shadow-[0_8px_28px_rgba(0,0,0,0.6)]"
               >
                 <input
                   value={askInput}
                   onFocus={() => setAskFocused(true)}
                   onBlur={() => setTimeout(() => setAskFocused(false), 180)}
                   onChange={(e) => setAskInput(e.target.value)}
-                  placeholder="Ask anything about this meeting…"
-                  className="min-w-0 flex-1 bg-transparent text-[13px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] outline-none"
+                  placeholder="Ask about this meeting"
+                  className="min-w-0 flex-1 bg-transparent text-[14px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] outline-none"
                 />
 
                 {askInput.trim() ? (
@@ -2369,18 +2614,7 @@ export const TimelineView = memo(function TimelineView({
                       <Send className="h-3.5 w-3.5" />
                     )}
                   </button>
-                ) : (
-                    <ProgressActionButton
-                      busy={Boolean(actionRunningLabel)}
-                      disabled={segments.length === 0 || Boolean(actionRunningLabel)}
-                      onClick={() =>
-                        handleTriggerAction(QUICK_ACTIONS[0].label, QUICK_ACTIONS[0].prompt)
-                      }
-                      idleLabel="Write a follow-up email"
-                      busyLabel="Drafting…"
-                      className="hidden shrink-0 rounded-full border border-[var(--hairline)] bg-white/[0.05] px-3 py-1.5 text-[12px] font-medium text-[var(--ink-primary)] hover:bg-white/[0.11] disabled:opacity-35 sm:inline-flex"
-                    />
-                )}
+                ) : null}
               </form>
             )}
           </div>
