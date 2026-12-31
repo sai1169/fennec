@@ -1,4 +1,4 @@
-import { editDictation, firstGood } from "./dictationText.js";
+import { editDictation, firstGood, isLongDictation } from "./dictationText.js";
 import { LiveDictation } from "./liveDictation.js";
 import type {
   AudioChunkPayload,
@@ -492,16 +492,17 @@ export class TranscriptionRouter {
       !raw ||
       preferences.dictationProfile === "raw_instant" ||
       !preferences.dictationCleanupWithGemini ||
-      opts.alreadyCleanedByGemini
+      (opts.alreadyCleanedByGemini && !isLongDictation(raw))
     ) {
       return { text: applyPersonal(raw), latencyMs: 0, polishProvider: "none" };
     }
 
     const style = resolveStyleInstruction(opts.activeApp, preferences.styleProfiles);
 
-    if (preferences.scriptMode === "romanized") {
+    if (preferences.scriptMode === "romanized" || isLongDictation(raw)) {
       const edited = await editDictation({
         raw,
+        scriptMode: preferences.scriptMode,
         groqApiKey: keys.groqApiKey,
         groqModel: keys.groqPolishModel,
         geminiApiKey: this.isCoolingDown("gemini") ? "" : keys.geminiApiKey,

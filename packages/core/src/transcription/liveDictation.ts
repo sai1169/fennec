@@ -40,11 +40,7 @@ export class LiveDictation {
   private attempts = 0;
   /** Everything recorded, in 100 ms pieces, with the places where a sentence break was marked. */
   private frames: string[] = [];
-  private breaksAfter = new Map<number, "pause" | "gap">();
-  private lastBreak: "pause" | "gap" = "pause";
-  /** Sentences tidied while the user is still speaking, so only the last ones are left at the end. */
-  private tidied: Array<Promise<string>> = [];
-  private tidiedFinals = 0;
+  private breaksAfter = new Set<number>();
   private readonly breaks = new SpeechBreaks();
   private sent = 0;
   /** Pieces before this one have been turned into final text. */
@@ -68,19 +64,14 @@ export class LiveDictation {
   push(pcm16Base64: string): void {
     if (this.closed || this.failed) return;
     this.frames.push(pcm16Base64);
-    const mark = this.breaks.push(Uint8Array.from(atob(pcm16Base64), (c) => c.charCodeAt(0)));
-    if (mark) this.breaksAfter.set(this.frames.length, mark);
+    if (this.breaks.push(Uint8Array.from(atob(pcm16Base64), (c) => c.charCodeAt(0)))) this.breaksAfter.add(this.frames.length);
     this.sendNew();
   }
 
   private sendNew(): void {
     while (this.ready && this.sent < this.frames.length) {
       this.send(this.frames[this.sent++]);
-      const mark = this.breaksAfter.get(this.sent);
-      if (mark) {
-        this.lastBreak = mark;
-        this.sendEnd();
-      }
+      if (this.breaksAfter.has(this.sent)) this.sendEnd();
     }
   }
 
@@ -99,18 +90,18 @@ export class LiveDictation {
     this.endedAt = started;
     if (this.ready) this.sendEnd();
 
-    type Heard = { rest: string; tidied: Array<Promise<string>>; provider: "gemini" | "groq" };
+    type Heard = { text: string; provider: "gemini" | "groq" };
     const live = async (): Promise<Heard> => {
       const complete = await this.waitForText();
       if (!this.text()) throw new Error("Live transcription returned nothing.");
       if (!complete) throw new Error("The last words did not arrive.");
-      return { rest: this.text(this.tidiedFinals), tidied: this.tidied, provider: "gemini" };
+      return { text: this.text(), provider: "gemini" };
     };
     const backup = async (): Promise<Heard> => {
       if (!recording.audioBytes || !recording.heardSpeech) throw new Error("No speech.");
       const res = await this.opts.router.transcribeWholeDictation(recording.audioBytes, recording.mimeType);
       if (res.isSilence || !res.text.trim()) throw new Error("No speech.");
-      return { rest: res.text, tidied: [], provider: res.provider === "groq" ? "groq" : "gemini" };
+      return { text: res.text, provider: res.provider === "groq" ? "groq" : "gemini" };
     };
 
     let heard: Heard | null = null;
@@ -123,7 +114,7 @@ export class LiveDictation {
     } catch (err) {
       problem = err;
       // A sentence without its last words is still better than nothing
-      if (this.text()) heard = { rest: this.text(this.tidiedFinals), tidied: this.tidied, provider: "gemini" };
+      if (this.text()) heard = { text: this.text(), provider: "gemini" };
     } finally {
       this.closed = true;
       this.close();
@@ -139,11 +130,9 @@ export class LiveDictation {
       return { text: "", isSilence: true, provider: "gemini", scriptMode, latencyMs: speechMs };
     }
 
-    const [edited, ...before] = await Promise.all([
-      this.opts.router.polishDictationText({ rawText: heard.rest, activeApp: recording.activeApp }),
-      ...heard.tidied,
-    ]);
-    const text = [...before, edited.text].filter((t) => t.trim()).join(" ");
+    // All of it at once: only then can it be laid out, and a correction reach back to what it corrects
+    const edited = await this.opts.router.polishDictationText({ rawText: heard.text, activeApp: recording.activeApp });
+    const text = edited.text.trim();
     const totalAfterStopMs = Date.now() - started;
     return {
       text,
@@ -245,7 +234,6 @@ export class LiveDictation {
     if (final) {
       this.finals.push(final);
       this.interim = "";
-      if (!this.endedAt && this.lastBreak === "pause") this.tidyFinished();
     } else if (interim) {
       this.interim = interim;
     } else {
@@ -259,15 +247,8 @@ export class LiveDictation {
     }
   }
 
-  private text(fromFinal = 0): string {
-    return normalizeTranscriptText([...this.finals.slice(fromFinal), this.interim].filter(Boolean).join(" ")).text;
-  }
-
-  private tidyFinished(): void {
-    const rawText = this.text(this.tidiedFinals);
-    if (rawText.split(/\s+/).length < 25) return;
-    this.tidiedFinals = this.finals.length;
-    this.tidied.push(this.opts.router.polishDictationText({ rawText }).then((r) => r.text));
+  private text(): string {
+    return normalizeTranscriptText([...this.finals, this.interim].filter(Boolean).join(" ")).text;
   }
 
   /** Waits for the last words. False if they never came. */

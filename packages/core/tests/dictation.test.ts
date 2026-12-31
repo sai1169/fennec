@@ -6,6 +6,7 @@ import {
   firstGood,
   keepsTheWords,
   LiveDictation,
+  madeOfWhatWasSaid,
   needsEditing,
   resetGeminiKeyPoolCooldowns,
   SpeechBreaks,
@@ -72,6 +73,73 @@ describe("text that reaches the cursor", () => {
     expect(v).toBe("quick");
     expect(Date.now() - t0).toBeLessThan(1000);
     await expect(firstGood([async () => Promise.reject(new Error("a")), async () => Promise.reject(new Error("b"))], 10)).rejects.toThrow("b");
+  });
+});
+
+describe("long, rambling speech", () => {
+  const ramble =
+    "So um I was thinking the login page is really slow, it takes five or six seconds and that is annoying. And also, you know, the colors, the colors do not match the logo. And then Ravi said the client wants the demo on Thursday, no no, on Friday, so we have to finish the payment part before that.";
+  const tidy =
+    "The login page is really slow, it takes five or six seconds and that is annoying. The colors do not match the logo.\n\nRavi said the client wants the demo on Friday, so we have to finish the payment part before that.";
+  const mixed = `${"నేను ఈ రోజు app test చేస్తున్నాను, login బాగానే ఉంది కానీ upload పని చేయట్లేదు. ".repeat(4)}रेपु meeting कि रानु.`;
+
+  const ask = async (raw: string, replies: { groq?: string; gemini?: string }) => {
+    const asked: string[] = [];
+    const bodies: string[] = [];
+    const out = await editDictation({
+      raw,
+      groqApiKey: "gsk_x",
+      geminiApiKey: KEY,
+      fetchImpl: (async (url: RequestInfo | URL, init?: RequestInit) => {
+        const who = String(url).includes("groq") ? "groq" : "gemini";
+        asked.push(who);
+        bodies.push(String(init?.body));
+        const text = replies[who] ?? "";
+        return who === "groq"
+          ? groqSays(text)
+          : new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text }] } }] }), { status: 200 });
+      }) as unknown as typeof fetch,
+    });
+    return { out, asked, bodies };
+  };
+
+  it("is always rewritten, as a whole, and keeps its paragraphs", async () => {
+    expect(needsEditing(ramble.replace(/um |no no, /g, ""))).toBe(true);
+    const { out, bodies } = await ask(ramble, { groq: tidy });
+    expect(out.text).toBe(tidy);
+    expect(bodies).toHaveLength(1);
+    expect(bodies[0]).toContain("Ravi said");
+    expect(bodies[0]).toContain("one per line");
+  });
+
+  it("follows the chosen script", async () => {
+    const said = "मैं कल office नहीं आऊंगा। ".repeat(12);
+    const out = await editDictation({
+      raw: said,
+      scriptMode: "native",
+      groqApiKey: "gsk_x",
+      fetchImpl: (async () => groqSays("मैं कल office नहीं आऊंगा। ".repeat(4))) as unknown as typeof fetch,
+    });
+    expect(out.provider).toBe("groq_llm");
+    expect(out.text).toContain("नहीं");
+  });
+
+  it("may lose the rambling, but not gain anything that was not said", () => {
+    expect(madeOfWhatWasSaid(ramble, tidy)).toBe(true);
+    expect(madeOfWhatWasSaid(ramble, "Sure! Here are several suggestions for improving your website performance: compress images, enable caching and minify scripts.")).toBe(false);
+    expect(madeOfWhatWasSaid(ramble, "Login slow.")).toBe(false);
+  });
+
+  it("asks Gemini first for Telugu and refuses it in Hindi", async () => {
+    const telugu = "Nenu ee roju app test chestunnanu.\n\nLogin bagane undi kani upload pani cheyatledu.";
+    const good = await ask(mixed, { groq: telugu, gemini: telugu });
+    expect(good.asked[0]).toBe("gemini");
+    expect(good.out.text).toBe(telugu);
+    const wrong = "Main aaj subah se app test kar raha hoon. Login theek chal raha hai, lekin upload nahi ho raha hai.";
+    expect(madeOfWhatWasSaid(mixed, wrong)).toBe(false);
+    // English around it must not hide a translation
+    const english = "The login page is slow and Ravi wants the demo on Friday, so please finish the payment part before that. ".repeat(3);
+    expect(madeOfWhatWasSaid(english + mixed, `${english}Today the login page works but the demo part is slow.`)).toBe(false);
   });
 });
 
