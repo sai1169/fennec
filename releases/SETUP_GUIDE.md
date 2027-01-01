@@ -84,6 +84,8 @@ It stays hidden on password fields.
 
 **Google Pay, PhonePe and other payment apps** refuse to pay while an app like this may read the screen. So voice typing switches itself off when you open one. Afterwards, tap the "Voice typing is off" notification to turn it on again.
 
+If Google Pay says "Payments blocked for safety", leave voice typing off and restart your phone. Google Pay [only unblocks after a restart](https://support.google.com/pay/india/answer/17165523). If this keeps happening, keep voice typing off.
+
 **If the switch is grey or Android says "Restricted setting":** go to **Settings → Apps → Fennec**, tap **⋮** at the top, choose **Allow restricted settings** and try again.
 
 ### Good to know
@@ -115,7 +117,7 @@ Sign-in on the ready-made apps is by invitation for now. Anyone can use their ow
 | The Mac copies the text but doesn't type it | Allow Fennec under **System Settings → Privacy & Security → Accessibility**. |
 | You can't hear the others in a call recording | On a Mac, allow system audio recording. On a phone, turn on speakerphone. |
 | Recording stops when the phone is locked | Set Fennec's battery use to **Unrestricted**. |
-| A bank or payment app complains about accessibility | Turn **Fennec voice typing** off under **Settings → Accessibility → Installed apps**, then try again. Tell us which app it was. |
+| A bank or payment app complains about accessibility | Turn **Fennec voice typing** off under **Settings → Accessibility → Installed apps**, restart the phone and try again. |
 | The voice typing button is missing on Android | Check that **Fennec voice typing** is still on under **Settings → Accessibility → Installed apps**. |
 
 Still stuck? [Open an issue](https://github.com/sai1169/fennec/issues) and say which device you have and what you see. Leave out your keys and anything private from your meetings.

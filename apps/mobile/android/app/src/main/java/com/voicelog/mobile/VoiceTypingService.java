@@ -157,7 +157,7 @@ public class VoiceTypingService extends AccessibilityService implements VoiceBar
         }
         PendingIntent settings = PendingIntent.getActivity(this, 0,
             new Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS), PendingIntent.FLAG_IMMUTABLE);
-        String how = "It went off so your payment can go through. When you're done, tap here to turn it on again.";
+        String how = "Payment apps don't allow it. Still blocked? Restart your phone. Tap here to turn it on again after paying.";
         Notification note = new NotificationCompat.Builder(this, "fennec_voice_typing")
             .setSmallIcon(R.drawable.ic_voice_mic)
             .setContentTitle("Voice typing is off")
