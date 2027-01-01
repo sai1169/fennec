@@ -2,6 +2,7 @@ import { memo, useMemo } from "react";
 import { ArrowRight, Loader2, Mic, X } from "lucide-react";
 import type { RecordingSession, UserPreferences } from "@voicelog/core";
 import type { MobileMicRoutingMode } from "../adapters/mobileBridge";
+import { SquashToggle } from "./CraftMotion";
 import { formatShortcutLabel } from "../utils/shortcuts";
 
 interface HomeViewProps {
@@ -32,9 +33,9 @@ interface HomeViewProps {
   onStartSolo: () => void;
   onStartCallRecording: (title?: string) => void;
   onToggleDictation: () => void;
-  /** The phone's floating button for voice typing. Null until known, and on computers. */
+  /** Talking instead of typing in other apps. Null where there is no such thing, as on the web. */
   voiceTypingOn: boolean | null;
-  onTurnOnVoiceTyping: () => void;
+  onSwitchVoiceTyping: (on: boolean) => void;
   onDismissDetectedMeeting: () => void;
   onOpenSession: (sessionId: string) => void;
 }
@@ -173,15 +174,24 @@ export const HomeView = memo(function HomeView(p: HomeViewProps) {
           </button>
         )}
 
+        {p.voiceTypingOn !== null && (
+          <div className="mt-10 flex items-center justify-between gap-4 pr-4 pl-5">
+            <span className="text-[14px] text-[var(--ink-primary)]">Voice typing in any app</span>
+            <SquashToggle checked={p.voiceTypingOn} onChange={p.onSwitchVoiceTyping} ariaLabel="Voice typing in any app" />
+          </div>
+        )}
         <button
           type="button"
+          disabled={p.isDesktop && p.voiceTypingOn === false}
           onClick={p.onToggleDictation}
-          className="mt-10 flex w-full items-center gap-4 rounded-2xl bg-white/[0.035] px-5 py-4 text-left transition hover:bg-white/[0.06]"
+          className={`${p.voiceTypingOn === null ? "mt-10" : "mt-3"} flex w-full items-center gap-4 rounded-2xl bg-white/[0.035] px-5 py-4 text-left transition enabled:hover:bg-white/[0.06]`}
         >
           <Mic className={`h-5 w-5 shrink-0 ${p.isDictating ? "text-[var(--accent-record)]" : "text-[var(--ink-secondary)]"}`} />
           <span className="text-[14px] leading-relaxed text-[var(--ink-secondary)]">
             {p.isDictating ? (
               "Listening. Click to finish."
+            ) : p.isDesktop && p.voiceTypingOn === false ? (
+              "Voice typing is off."
             ) : p.isDesktop ? (
               <>
                 Hold <Key>{formatShortcutLabel(p.preferences.dictationShortcut, true)}</Key> and talk to type in any app.
@@ -194,20 +204,6 @@ export const HomeView = memo(function HomeView(p: HomeViewProps) {
             )}
           </span>
         </button>
-        {p.voiceTypingOn === false && (
-          <div className="mt-3 flex items-center gap-4 rounded-2xl bg-white/[0.035] py-3 pr-3 pl-5">
-            <p className="flex-1 text-[14px] leading-relaxed text-[var(--ink-secondary)]">
-              Talk instead of typing in any app, with a small button above your keyboard.
-            </p>
-            <button
-              type="button"
-              onClick={p.onTurnOnVoiceTyping}
-              className="shrink-0 rounded-full bg-[var(--accent-brass)] px-4 py-2 text-[13px] font-semibold text-[#0D0C0B]"
-            >
-              Turn on
-            </button>
-          </div>
-        )}
 
         {recent.length > 0 && (
           <section className="mt-12">

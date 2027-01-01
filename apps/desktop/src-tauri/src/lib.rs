@@ -953,9 +953,20 @@ fn register_shortcuts(
         });
     }
 
+    reset_chord_dictation_state();
+    // Voice typing is switched off
+    if dictation_shortcut_str.trim().is_empty() {
+        return Ok(ShortcutRegistrationStatus {
+            registered: false,
+            active_dictation_shortcut: String::new(),
+            engine: "off".to_string(),
+            needs_accessibility: false,
+            warning: None,
+        });
+    }
+
     // Chord combo (e.g. Alt+Space, CommandOrControl+Shift+Space) -> works globally even before Accessibility!
     // Postel's law: if another app (e.g. ChatGPT / Alfred) already claimed Alt+Space, automatically fall back!
-    reset_chord_dictation_state();
     match register_chord_dictation_shortcut(app, dictation_shortcut_str) {
         Ok(()) => Ok(ShortcutRegistrationStatus {
             registered: true,

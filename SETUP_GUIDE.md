@@ -69,11 +69,11 @@ Tell people when you record them. In many places the law requires it.
 - **Hold `fn`** and talk. Let go, and the text appears at your cursor.
 - **Double-tap `fn`** to talk without holding it. Press ✓ when you're done, or ✕ to cancel.
 
-You can pick another key under **Settings → General**. On Windows it works the same way, and the same page shows which key to use.
+Switch voice typing on or off on the home screen. You can pick another key under **Settings → General**. On Windows it works the same way, and the same page shows which key to use.
 
 ### Android
 
-1. Open Fennec and tap **Turn on** on the home screen.
+1. Open Fennec and switch on **Voice typing in any app** on the home screen. The same switch turns it off again at once.
 2. In the settings page that opens, tap **Installed apps → Fennec voice typing** and switch it on. Android warns you that Fennec can see your screen. Fennec uses this to see when the keyboard is open and which app you're in, and to type your words.
 3. A small microphone button now appears whenever your keyboard is open:
    - **Tap** it and talk, then tap ✓. Tap ✕ to cancel.

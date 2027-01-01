@@ -61,7 +61,7 @@ export function GeneralSettings(p: {
   onAllowTyping: () => void;
   onOpenPage: (tab: ActiveNavTab) => void;
   update: AppUpdate;
-  /** The phone's floating button. Null on computers. */
+  /** Talking instead of typing in other apps. Null on the web. */
   voiceTypingOn: boolean | null;
   onSwitchVoiceTyping: (on: boolean) => void;
   onRerunSetupGuide?: () => void;
@@ -75,6 +75,16 @@ export function GeneralSettings(p: {
 
   return (
     <div className="divide-y divide-[var(--hairline)]">
+      {p.voiceTypingOn !== null && (
+        <Row label="Voice typing in any app" hint={
+            p.isDesktop
+              ? "Off means the voice typing key does nothing."
+              : "A small button above your keyboard. Tap it to talk, or hold it while you talk. Drag it to move it."
+          }
+        >
+          <SquashToggle checked={p.voiceTypingOn} onChange={p.onSwitchVoiceTyping} />
+        </Row>
+      )}
       {p.isDesktop && (
         <>
           <Row label="Voice typing key" hint="Hold it and talk. Double-tap to keep going hands-free.">
@@ -104,11 +114,6 @@ export function GeneralSettings(p: {
             </Row>
           )}
         </>
-      )}
-      {p.voiceTypingOn !== null && (
-        <Row label="Voice typing in any app" hint="A small button above your keyboard. Tap it to talk, or hold it while you talk. Drag it to move it.">
-          <SquashToggle checked={p.voiceTypingOn} onChange={p.onSwitchVoiceTyping} />
-        </Row>
       )}
       <Row label="Write Hindi and Telugu in">
         <Choice

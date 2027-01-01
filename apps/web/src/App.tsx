@@ -81,6 +81,7 @@ import { dropFirstVersion, getFirstVersion, keepFirstVersion } from "./adapters/
 import { checkDone, checkLater, checkStarted, editedLines, nextCheckDue, rememberEditedLine } from "./adapters/finalChecks";
 import { useAppUpdate } from "./adapters/useAppUpdate";
 import { fetchLogin, loadRemovedNotes, loadSyncedKeys, rememberRemovedNotes, saveSyncedKeys } from "./adapters/account";
+import { isDictationOn, setDictationOn } from "./adapters/dictationSwitch";
 import { ViewBoundary } from "./components/ViewBoundary";
 import { MeetingPreview } from "./adapters/meetingPreview";
 import { formatShortcutLabel } from "./utils/shortcuts";
@@ -2623,7 +2624,7 @@ export function App() {
   // The question about a call can be closed here or in the floating bar
   useEffect(() => onQuietCall(() => setDetectedMeetingApp(null)), []);
 
-  const [voiceTypingOn, setVoiceTypingOn] = useState<boolean | null>(null);
+  const [voiceTypingOn, setVoiceTypingOn] = useState<boolean | null>(isDesktop ? isDictationOn() : null);
   // Voice typing in other apps runs without this page, so look whenever Fennec is opened
   useEffect(() => {
     if (!isMobileNative || !isDataReady) return;
@@ -2651,7 +2652,13 @@ export function App() {
   const switchVoiceTyping = useCallback(
     async (on: boolean) => {
       try {
-        if (on) await mobileBridge.turnOnVoiceTyping();
+        if (isDesktop) {
+          setDictationOn(on);
+          setVoiceTypingOn(on);
+          if (!on && isDictatingRef.current) await cancelDictationRef.current();
+          const prefs = prefsRef.current;
+          await desktopBridge.updateShortcuts(prefs.recordShortcut, prefs.dictationShortcut);
+        } else if (on) await mobileBridge.turnOnVoiceTyping();
         else {
           await mobileBridge.turnOffVoiceTyping();
           setVoiceTypingOn(false);
@@ -2660,7 +2667,7 @@ export function App() {
         showToast(err instanceof Error ? err.message : String(err));
       }
     },
-    [showToast]
+    [isDesktop, showToast]
   );
 
   const finishDictationCapture = useCallback(async () => {
@@ -2899,7 +2906,7 @@ export function App() {
         setDetectedMeetingApp(null);
       }),
       desktopBridge.onToggleDictationRequested(() => {
-        dictationRef.current();
+        if (isDictationOn() || isDictatingRef.current) dictationRef.current();
       }),
       desktopBridge.onCancelDictationRequested(() => {
         cancelDictationRef.current();
@@ -3455,7 +3462,7 @@ export function App() {
               }}
               onToggleDictation={handleToggleDictation}
               voiceTypingOn={voiceTypingOn}
-              onTurnOnVoiceTyping={() => void switchVoiceTyping(true)}
+              onSwitchVoiceTyping={(on) => void switchVoiceTyping(on)}
               onDismissDetectedMeeting={() => {
                 if (detectedMeetingApp) quietCall(detectedMeetingApp);
                 setDetectedMeetingApp(null);

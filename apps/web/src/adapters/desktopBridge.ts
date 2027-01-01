@@ -1,3 +1,4 @@
+import { isDictationOn } from "./dictationSwitch";
 import type { AudioLevels, FirebaseWebConfig, GoogleCredentialTokens, PendingAudioChunk, SpeakerChannel } from "@voicelog/core";
 import { isTauriDesktop } from "./platform";
 
@@ -302,7 +303,8 @@ export const desktopBridge = {
   ): Promise<ShortcutRegistrationStatus> {
     return tauriInvoke<ShortcutRegistrationStatus>("update_shortcuts", {
       recordShortcut,
-      dictationShortcut,
+      // Without a key, nothing can start voice typing
+      dictationShortcut: isDictationOn() ? dictationShortcut : "",
     });
   },
 

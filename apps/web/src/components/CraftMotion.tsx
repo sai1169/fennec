@@ -8,11 +8,14 @@ export const SquashToggle = memo(function SquashToggle({
   checked,
   onChange,
   label,
+  ariaLabel,
   disabled = false,
 }: {
   checked: boolean;
   onChange: (next: boolean) => void;
   label?: string;
+  /** Its name for screen readers, when the words beside it are not part of it. */
+  ariaLabel?: string;
   disabled?: boolean;
 }) {
   const [stretching, setStretching] = useState(false);
@@ -37,6 +40,7 @@ export const SquashToggle = memo(function SquashToggle({
       type="button"
       role="switch"
       aria-checked={checked}
+      aria-label={ariaLabel}
       disabled={disabled}
       onClick={toggle}
       className={`group inline-flex items-center gap-2.5 select-none ${
