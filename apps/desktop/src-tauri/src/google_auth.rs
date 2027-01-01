@@ -17,7 +17,8 @@ fn escape_html(input: &str) -> String {
         .replace('\'', "&#39;")
 }
 
-fn build_auth_html(config_value: &Value, is_android: bool) -> String {
+/// `secret` proves that an answer comes from this page, and not from another one open in the browser.
+fn build_auth_html(config_value: &Value, secret: &str) -> String {
     let project_id = config_value
         .get("projectId")
         .and_then(|v| v.as_str())
@@ -61,7 +62,6 @@ fn build_auth_html(config_value: &Value, is_android: bool) -> String {
   <script src="https://www.gstatic.com/firebasejs/11.10.0/firebase-auth-compat.js"></script>
   <script>
     const cfg = {safe_json};
-    const isAndroid = {is_android};
     const st = document.getElementById('st');
     const gbtn = document.getElementById('gbtn');
     const rbtn = document.getElementById('rbtn');
@@ -82,7 +82,7 @@ fn build_auth_html(config_value: &Value, is_android: bool) -> String {
       }}
       const r = await fetch('/complete', {{
         method: 'POST',
-        headers: {{ 'Content-Type': 'application/json' }},
+        headers: {{ 'Content-Type': 'application/json', 'X-Fennec-Secret': '{secret}' }},
         body: JSON.stringify(payload)
       }});
       if (!r.ok) throw new Error('Could not send credential back to Fennec.');
@@ -90,9 +90,7 @@ fn build_auth_html(config_value: &Value, is_android: bool) -> String {
       st.textContent = '✓ Signed in as ' + (payload.email || 'Google account') + '. Returning to Fennec…';
       gbtn.style.display = 'none';
       rbtn.style.display = 'none';
-      if (!isAndroid) {{
-        setTimeout(() => {{ window.close(); }}, 500);
-      }}
+      setTimeout(() => {{ window.close(); }}, 500);
     }}
 
     auth.getRedirectResult().then((res) => {{
@@ -120,11 +118,28 @@ fn build_auth_html(config_value: &Value, is_android: bool) -> String {
 </html>"#,
         project = escape_html(project_id),
         safe_json = safe_json,
-        is_android = if is_android { "true" } else { "false" }
+        secret = secret
     )
 }
 
-fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, Vec<u8>)> {
+struct HttpRequest {
+    method: String,
+    path: String,
+    host: String,
+    secret: String,
+    body: Vec<u8>,
+}
+
+/// Only our own page knows the secret, and a foreign name that points at this computer is refused too.
+fn is_from_our_page(req: &HttpRequest, port: u16, secret: &str) -> bool {
+    is_for_us(req, port) && !secret.is_empty() && req.secret == secret
+}
+
+fn is_for_us(req: &HttpRequest, port: u16) -> bool {
+    req.host == format!("localhost:{port}") || req.host == format!("127.0.0.1:{port}")
+}
+
+fn read_http_request(stream: &mut TcpStream) -> Option<HttpRequest> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let mut buf = Vec::with_capacity(4096);
     let mut tmp = [0u8; 2048];
@@ -152,10 +167,16 @@ fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, Vec<u8>)
     let path = parts.next()?.to_string();
 
     let mut content_len: usize = 0;
+    let mut host = String::new();
+    let mut secret = String::new();
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
             if k.trim().eq_ignore_ascii_case("content-length") {
                 content_len = v.trim().parse::<usize>().unwrap_or(0).min(1_048_576);
+            } else if k.trim().eq_ignore_ascii_case("host") {
+                host = v.trim().to_ascii_lowercase();
+            } else if k.trim().eq_ignore_ascii_case("x-fennec-secret") {
+                secret = v.trim().to_string();
             }
         }
     }
@@ -169,12 +190,12 @@ fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, Vec<u8>)
         }
     }
     body.truncate(content_len);
-    Some((method, path, body))
+    Some(HttpRequest { method, path, host, secret, body })
 }
 
 fn send_http_response(stream: &mut TcpStream, status: &str, content_type: &str, body: &[u8]) {
     let header = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n",
         body.len()
     );
     let _ = stream.write_all(header.as_bytes());
@@ -185,28 +206,34 @@ fn send_http_response(stream: &mut TcpStream, status: &str, content_type: &str, 
 fn spawn_listener_loop(
     listener: TcpListener,
     html: Arc<String>,
+    secret: Arc<String>,
     done: Arc<AtomicBool>,
     tx: mpsc::Sender<Result<String, String>>,
     deadline: Instant,
 ) {
     thread::spawn(move || {
         let _ = listener.set_nonblocking(true);
+        let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
         while !done.load(Ordering::Relaxed) && Instant::now() < deadline {
             match listener.accept() {
                 Ok((mut stream, _)) => {
                     let _ = stream.set_nonblocking(false);
-                    if let Some((method, path, body)) = read_http_request(&mut stream) {
-                        if method == "OPTIONS" {
-                            send_http_response(&mut stream, "204 No Content", "text/plain", b"");
-                        } else if method == "GET" && (path == "/" || path.starts_with("/?")) {
+                    if let Some(req) = read_http_request(&mut stream) {
+                        if !is_for_us(&req, port) {
+                            send_http_response(&mut stream, "403 Forbidden", "text/plain", b"Not allowed");
+                        } else if req.method == "GET" && (req.path == "/" || req.path.starts_with("/?")) {
                             send_http_response(
                                 &mut stream,
                                 "200 OK",
                                 "text/html; charset=utf-8",
                                 html.as_bytes(),
                             );
-                        } else if method == "POST" && path == "/complete" {
-                            let body_str = String::from_utf8_lossy(&body).to_string();
+                        } else if req.method == "POST" && req.path == "/complete" {
+                            if !is_from_our_page(&req, port, &secret) {
+                                send_http_response(&mut stream, "403 Forbidden", "text/plain", b"Not allowed");
+                                continue;
+                            }
+                            let body_str = String::from_utf8_lossy(&req.body).to_string();
                             if serde_json::from_str::<Value>(&body_str).is_ok() {
                                 send_http_response(
                                     &mut stream,
@@ -277,7 +304,8 @@ pub async fn start_google_auth_loopback(
 ) -> Result<String, String> {
     let config_val: Value = serde_json::from_str(&firebase_config_json)
         .map_err(|e| format!("Invalid Firebase config JSON: {e}"))?;
-    let html = Arc::new(build_auth_html(&config_val, false));
+    let secret = Arc::new(uuid::Uuid::new_v4().simple().to_string());
+    let html = Arc::new(build_auth_html(&config_val, &secret));
 
     let v4_listener = TcpListener::bind("127.0.0.1:0")
         .map_err(|e| format!("Could not bind local auth callback server: {e}"))?;
@@ -290,11 +318,11 @@ pub async fn start_google_auth_loopback(
     let done = Arc::new(AtomicBool::new(false));
     let deadline = Instant::now() + Duration::from_secs(180);
 
-    spawn_listener_loop(v4_listener, html.clone(), done.clone(), tx.clone(), deadline);
+    spawn_listener_loop(v4_listener, html.clone(), secret.clone(), done.clone(), tx.clone(), deadline);
 
     // Best-effort IPv6 loopback on the same port because `http://localhost` resolves to `::1` first on macOS/Windows
     if let Ok(v6_listener) = TcpListener::bind(SocketAddr::from((Ipv6Addr::LOCALHOST, port))) {
-        spawn_listener_loop(v6_listener, html, done.clone(), tx, deadline);
+        spawn_listener_loop(v6_listener, html, secret, done.clone(), tx, deadline);
     }
 
     let url = format!("http://localhost:{port}/");
@@ -317,4 +345,46 @@ pub async fn start_google_auth_loopback(
     }
 
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ask(port: u16, request: &str) -> String {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.write_all(request.as_bytes()).unwrap();
+        let mut out = String::new();
+        let _ = s.read_to_string(&mut out);
+        out
+    }
+
+    #[test]
+    fn only_our_own_page_can_finish_a_sign_in() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let secret = "s3cret";
+        let html = build_auth_html(&serde_json::json!({ "projectId": "demo" }), secret);
+        assert!(html.contains("'X-Fennec-Secret': 's3cret'"));
+        let (tx, rx) = mpsc::channel();
+        let done = Arc::new(AtomicBool::new(false));
+        spawn_listener_loop(
+            listener, Arc::new(html), Arc::new(secret.into()), done, tx, Instant::now() + Duration::from_secs(10),
+        );
+        let post = |host: &str, extra: &str| {
+            format!("POST /complete HTTP/1.1\r\nHost: {host}\r\n{extra}Content-Length: 15\r\n\r\n{{\"idToken\":\"a\"}}")
+        };
+        let here = format!("localhost:{port}");
+
+        let page = ask(port, &format!("GET / HTTP/1.1\r\nHost: {here}\r\n\r\n"));
+        assert!(page.starts_with("HTTP/1.1 200") && !page.contains("Access-Control-Allow-Origin"));
+        // Another page, a wrong secret, and a foreign name that leads here
+        assert!(ask(port, &post(&here, "")).starts_with("HTTP/1.1 403"));
+        assert!(ask(port, &post(&here, "X-Fennec-Secret: guess\r\n")).starts_with("HTTP/1.1 403"));
+        assert!(ask(port, &post("evil.example", "X-Fennec-Secret: s3cret\r\n")).starts_with("HTTP/1.1 403"));
+        assert!(rx.try_recv().is_err());
+
+        assert!(ask(port, &post(&here, "X-Fennec-Secret: s3cret\r\n")).starts_with("HTTP/1.1 200"));
+        assert!(rx.recv_timeout(Duration::from_secs(2)).unwrap().unwrap().contains("idToken"));
+    }
 }

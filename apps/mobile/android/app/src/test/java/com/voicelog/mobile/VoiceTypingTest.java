@@ -49,6 +49,29 @@ public class VoiceTypingTest {
     }
 
     @Test
+    public void goesOffForPaymentsOnly() {
+        java.util.Set<String> apps = new java.util.HashSet<>(
+            java.util.Arrays.asList("com.google.android.apps.nbu.paisa.user", "com.phonepe.app", "com.whatsapp"));
+        String pin = "org.npci.upi.security.pinactivitycomponent.GetCredential";
+        assertTrue(PaymentApps.isPaying(apps, "com.google.android.apps.nbu.paisa.user", "x.MainActivity"));
+        assertTrue(PaymentApps.isPaying(apps, "com.phonepe.app", null));
+        assertFalse(PaymentApps.isPaying(apps, "com.whatsapp", "com.whatsapp.Conversation"));
+        assertTrue(PaymentApps.isPaying(apps, "com.whatsapp", pin));
+        assertTrue(PaymentApps.isPaying(apps, "com.some.shop", pin));
+        assertFalse(PaymentApps.isPaying(apps, "com.google.android.gm", null));
+        assertFalse(PaymentApps.isPaying(apps, null, null));
+    }
+
+    @Test
+    public void acceptsOnlyASignInThatWasStartedHere() {
+        long start = 1_000_000;
+        assertTrue(VoiceLogAudioPlugin.isOurSignIn("abc", start, "abc", start + 60_000));
+        assertFalse(VoiceLogAudioPlugin.isOurSignIn("abc", start, "xyz", start + 60_000));
+        assertFalse(VoiceLogAudioPlugin.isOurSignIn("", 0, "", start));
+        assertFalse(VoiceLogAudioPlugin.isOurSignIn("abc", start, "abc", start + 11 * 60_000));
+    }
+
+    @Test
     public void writesAProperWavHeader() {
         byte[] wav = DictationMic.toWav(new byte[320]);
         assertEquals(364, wav.length);

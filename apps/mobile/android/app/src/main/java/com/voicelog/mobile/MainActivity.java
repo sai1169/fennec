@@ -19,7 +19,7 @@ public class MainActivity extends BridgeActivity {
     public void onCreate(Bundle savedInstanceState) {
         registerPlugin(VoiceLogAudioPlugin.class);
         super.onCreate(savedInstanceState);
-        VoiceLogAudioPlugin.handleAuthReturnIntent(getIntent());
+        VoiceLogAudioPlugin.handleAuthReturnIntent(this, getIntent());
 
         Window window = getWindow();
         int obsidian = Color.parseColor("#0D0C0B");
@@ -52,6 +52,6 @@ public class MainActivity extends BridgeActivity {
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
-        VoiceLogAudioPlugin.handleAuthReturnIntent(intent);
+        VoiceLogAudioPlugin.handleAuthReturnIntent(this, intent);
     }
 }

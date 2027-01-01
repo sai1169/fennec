@@ -2,6 +2,10 @@ package com.voicelog.mobile;
 
 import android.Manifest;
 import android.accessibilityservice.AccessibilityService;
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
@@ -10,6 +14,7 @@ import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.graphics.Point;
 import android.graphics.Rect;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.view.Display;
@@ -17,6 +22,9 @@ import android.view.WindowManager;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityWindowInfo;
+import androidx.core.app.NotificationCompat;
+import java.util.Collections;
+import java.util.Set;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -36,11 +44,14 @@ public class VoiceTypingService extends AccessibilityService implements VoiceBar
 
     private static final long FOLLOW_MS = 700;
 
+    private static final int OFF_NOTE = 7301;
+
     private static volatile VoiceTypingService running;
 
     private enum State { IDLE, LISTENING, WORKING }
 
     private final Handler main = new Handler(Looper.getMainLooper());
+    private Set<String> paymentApps = Collections.emptySet();
     private VoiceBar bar;
     private DictationEngine engine;
     private DictationMic mic;
@@ -85,6 +96,13 @@ public class VoiceTypingService extends AccessibilityService implements VoiceBar
         running = this;
         bar = new VoiceBar(this, this);
         registerReceiver(screenOff, new IntentFilter(Intent.ACTION_SCREEN_OFF));
+        paymentApps = PaymentApps.installed(this);
+        getSystemService(NotificationManager.class).cancel(OFF_NOTE);
+        AccessibilityNodeInfo open = getRootInActiveWindow();
+        if (open != null && PaymentApps.isPaying(paymentApps, open.getPackageName(), null)) {
+            stepAside();
+            return;
+        }
         updatePlace();
     }
 
@@ -116,9 +134,41 @@ public class VoiceTypingService extends AccessibilityService implements VoiceBar
 
     @Override
     public void onAccessibilityEvent(AccessibilityEvent event) {
+        if (event.getEventType() == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+            && PaymentApps.isPaying(paymentApps, event.getPackageName(), event.getClassName())) {
+            stepAside();
+            return;
+        }
         // The keyboard slides in over several events
         main.removeCallbacks(look);
         main.postDelayed(look, 80);
+    }
+
+    /**
+     * Gives up the permission before a payment. Android lets only the user give it back, so a note says
+     * how. Merely hiding the button would leave Fennec able to see the payment, and the payment refused.
+     */
+    private void stepAside() {
+        if (running == null) return;
+        NotificationManager notes = getSystemService(NotificationManager.class);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            notes.createNotificationChannel(
+                new NotificationChannel("fennec_voice_typing", "Voice typing", NotificationManager.IMPORTANCE_LOW));
+        }
+        PendingIntent settings = PendingIntent.getActivity(this, 0,
+            new Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS), PendingIntent.FLAG_IMMUTABLE);
+        String how = "It went off so your payment can go through. When you're done, tap here to turn it on again.";
+        Notification note = new NotificationCompat.Builder(this, "fennec_voice_typing")
+            .setSmallIcon(R.drawable.ic_voice_mic)
+            .setContentTitle("Voice typing is off")
+            .setContentText(how)
+            .setStyle(new NotificationCompat.BigTextStyle().bigText(how))
+            .setContentIntent(settings)
+            .setAutoCancel(true)
+            .build();
+        notes.notify(OFF_NOTE, note);
+        disableSelf();
+        close();
     }
 
     private void updatePlace() {

@@ -3,6 +3,7 @@ package com.voicelog.mobile;
 import android.Manifest;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.media.AudioDeviceInfo;
 import android.media.AudioManager;
 import android.net.Uri;
@@ -148,7 +149,14 @@ public class VoiceLogAudioPlugin extends Plugin implements VoiceLogRecordingServ
         call.resolve(res);
     }
 
-    public static void handleAuthReturnIntent(Intent intent) {
+    /** How long a started sign-in may take. */
+    private static final long AUTH_LASTS_MS = 10 * 60_000L;
+
+    /**
+     * Takes over a sign-in that was finished in the browser. Any app or web page can send this, so it only
+     * counts with the secret of the sign-in that was started here.
+     */
+    public static void handleAuthReturnIntent(Context context, Intent intent) {
         if (intent == null) return;
         Uri data = intent.getData();
         if (data == null || !"fennec".equals(data.getScheme()) || !"auth-return".equals(data.getHost())) {
@@ -161,6 +169,7 @@ public class VoiceLogAudioPlugin extends Plugin implements VoiceLogRecordingServ
         if (fragment == null || fragment.isEmpty()) return;
 
         JSObject tokens = new JSObject();
+        String secret = "";
         for (String pair : fragment.split("&")) {
             int eq = pair.indexOf('=');
             if (eq <= 0) continue;
@@ -168,9 +177,16 @@ public class VoiceLogAudioPlugin extends Plugin implements VoiceLogRecordingServ
             String v = Uri.decode(pair.substring(eq + 1));
             if (("idToken".equals(k) || "accessToken".equals(k) || "email".equals(k)) && !v.isEmpty()) {
                 tokens.put(k, v);
+            } else if ("secret".equals(k)) {
+                secret = v;
             }
         }
         if (!tokens.has("idToken") && !tokens.has("accessToken")) return;
+        // Kept on disk, because Android may close Fennec while the browser is open
+        SharedPreferences started = context.getSharedPreferences("fennec_sign_in", Context.MODE_PRIVATE);
+        boolean ours = isOurSignIn(started.getString("secret", ""), started.getLong("at", 0), secret, System.currentTimeMillis());
+        if (!ours) return;
+        started.edit().clear().apply();
 
         PluginCall call = pendingGoogleAuthCall;
         pendingGoogleAuthCall = null;
@@ -183,6 +199,10 @@ public class VoiceLogAudioPlugin extends Plugin implements VoiceLogRecordingServ
         if (active != null) {
             active.notifyListeners("googleAuthCallback", tokens);
         }
+    }
+
+    static boolean isOurSignIn(String expected, long startedAt, String given, long now) {
+        return !expected.isEmpty() && expected.equals(given) && now >= startedAt && now - startedAt < AUTH_LASTS_MS;
     }
 
     @PluginMethod
@@ -708,11 +728,14 @@ public class VoiceLogAudioPlugin extends Plugin implements VoiceLogRecordingServ
             }
             pendingGoogleAuthCall = call;
             pendingGoogleAuthTokens = null;
-            final ServerSocket server = new ServerSocket(0);
+            final ServerSocket server = new ServerSocket(0, 8, java.net.InetAddress.getByName("127.0.0.1"));
             server.setSoTimeout(500);
             activeAuthSocket = server;
             final int port = server.getLocalPort();
-            final String html = buildGoogleAuthHtml(safeConfigJson, projectLabel);
+            final String secret = java.util.UUID.randomUUID().toString();
+            getContext().getSharedPreferences("fennec_sign_in", Context.MODE_PRIVATE).edit()
+                .putString("secret", secret).putLong("at", System.currentTimeMillis()).apply();
+            final String html = buildGoogleAuthHtml(safeConfigJson, projectLabel, secret);
             final AtomicBoolean done = new AtomicBoolean(false);
             final long deadline = System.currentTimeMillis() + 180_000L;
 
@@ -722,7 +745,7 @@ public class VoiceLogAudioPlugin extends Plugin implements VoiceLogRecordingServ
                         Socket client = null;
                         try {
                             client = server.accept();
-                            handleAuthHttpClient(client, html, call, done);
+                            handleAuthHttpClient(client, html, "localhost:" + port, secret, call, done);
                         } catch (SocketTimeoutException ignored) {
                         } catch (Exception ex) {
                             if (!done.get() && server.isClosed()) break;
@@ -751,7 +774,7 @@ public class VoiceLogAudioPlugin extends Plugin implements VoiceLogRecordingServ
         }
     }
 
-    private void handleAuthHttpClient(Socket client, String html, PluginCall call, AtomicBoolean done) throws Exception {
+    private void handleAuthHttpClient(Socket client, String html, String here, String secret, PluginCall call, AtomicBoolean done) throws Exception {
         client.setSoTimeout(5000);
         InputStream in = new BufferedInputStream(client.getInputStream());
         ByteArrayOutputStream raw = new ByteArrayOutputStream();
@@ -782,8 +805,12 @@ public class VoiceLogAudioPlugin extends Plugin implements VoiceLogRecordingServ
         String path = reqParts[1];
 
         int contentLength = 0;
+        String host = "";
+        String given = "";
         for (int i = 1; i < lines.length; i++) {
             int idx = lines[i].indexOf(':');
+            if (idx > 0 && lines[i].substring(0, idx).trim().equalsIgnoreCase("host")) host = lines[i].substring(idx + 1).trim();
+            if (idx > 0 && lines[i].substring(0, idx).trim().equalsIgnoreCase("x-fennec-secret")) given = lines[i].substring(idx + 1).trim();
             if (idx > 0 && lines[i].substring(0, idx).trim().equalsIgnoreCase("content-length")) {
                 try {
                     contentLength = Math.min(1048576, Integer.parseInt(lines[i].substring(idx + 1).trim()));
@@ -804,11 +831,13 @@ public class VoiceLogAudioPlugin extends Plugin implements VoiceLogRecordingServ
         }
 
         OutputStream out = client.getOutputStream();
-        if ("OPTIONS".equals(method)) {
-            writeHttpResponse(out, "204 No Content", "text/plain", new byte[0]);
+        boolean answer = "POST".equals(method) && "/complete".equals(path);
+        // Another page in the browser neither knows the secret nor can read it
+        if (!here.equalsIgnoreCase(host) || (answer && !secret.equals(given))) {
+            writeHttpResponse(out, "403 Forbidden", "text/plain", "Not allowed".getBytes(StandardCharsets.UTF_8));
         } else if ("GET".equals(method) && ("/".equals(path) || path.startsWith("/?"))) {
             writeHttpResponse(out, "200 OK", "text/html; charset=utf-8", html.getBytes(StandardCharsets.UTF_8));
-        } else if ("POST".equals(method) && "/complete".equals(path)) {
+        } else if (answer) {
             String bodyStr = new String(bodyStream.toByteArray(), StandardCharsets.UTF_8);
             JSONObject obj = new JSONObject(bodyStr);
             JSObject result = new JSObject();
@@ -816,6 +845,7 @@ public class VoiceLogAudioPlugin extends Plugin implements VoiceLogRecordingServ
             if (!obj.isNull("accessToken")) result.put("accessToken", obj.optString("accessToken"));
             if (!obj.isNull("email")) result.put("email", obj.optString("email"));
             if (done.compareAndSet(false, true)) {
+                getContext().getSharedPreferences("fennec_sign_in", Context.MODE_PRIVATE).edit().clear().apply();
                 if (pendingGoogleAuthCall == call) {
                     pendingGoogleAuthCall = null;
                     call.resolve(result);
@@ -833,9 +863,8 @@ public class VoiceLogAudioPlugin extends Plugin implements VoiceLogRecordingServ
             + "Content-Type: " + contentType + "\r\n"
             + "Content-Length: " + body.length + "\r\n"
             + "Cache-Control: no-store\r\n"
-            + "Access-Control-Allow-Origin: *\r\n"
-            + "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-            + "Access-Control-Allow-Headers: Content-Type\r\n"
+            + "X-Frame-Options: DENY\r\n"
+            + "Referrer-Policy: no-referrer\r\n"
             + "Connection: close\r\n\r\n";
         out.write(header.getBytes(StandardCharsets.UTF_8));
         out.write(body);
@@ -850,7 +879,7 @@ public class VoiceLogAudioPlugin extends Plugin implements VoiceLogRecordingServ
             .replace("'", "&#39;");
     }
 
-    private static String buildGoogleAuthHtml(String safeConfigJson, String escapedProject) {
+    private static String buildGoogleAuthHtml(String safeConfigJson, String escapedProject, String secret) {
         return "<!doctype html><html lang='en'><head><meta charset='utf-8'/>"
             + "<meta name='viewport' content='width=device-width,initial-scale=1'/>"
             + "<title>Fennec · Sign in with Google</title>"
@@ -876,9 +905,10 @@ public class VoiceLogAudioPlugin extends Plugin implements VoiceLogRecordingServ
             + "async function done(res){const c=(res&&res.credential)||(firebase.auth.GoogleAuthProvider.credentialFromResult&&firebase.auth.GoogleAuthProvider.credentialFromResult(res))||null;"
             + "const p={idToken:(c&&c.idToken)||null,accessToken:(c&&c.accessToken)||null,email:(res&&res.user&&res.user.email)||null};"
             + "if(!p.idToken&&!p.accessToken)throw new Error('No Google token returned.');"
-            + "const q=new URLSearchParams();if(p.idToken)q.set('idToken',p.idToken);if(p.accessToken)q.set('accessToken',p.accessToken);if(p.email)q.set('email',p.email);"
-            + "const deep='fennec://auth-return#'+q.toString();"
-            + "try{await fetch('/complete',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(p)});}catch(_){}"
+            // The sign-in itself is only put in the link if Fennec was closed meanwhile, and only Fennec can open it
+            + "const q=new URLSearchParams({secret:'" + secret + "'});if(p.idToken)q.set('idToken',p.idToken);if(p.accessToken)q.set('accessToken',p.accessToken);if(p.email)q.set('email',p.email);"
+            + "const link=x=>'intent://auth-return'+x+'#Intent;scheme=fennec;package=com.voicelog.mobile;end';let deep=link('?'+q.toString());"
+            + "try{const a=await fetch('/complete',{method:'POST',headers:{'Content-Type':'application/json','X-Fennec-Secret':'" + secret + "'},body:JSON.stringify(p)});if(a.ok)deep=link('');}catch(_){}"
             + "st.className='st ok';st.textContent='✓ Signed in as '+(p.email||'Google account')+'. Returning to Fennec…';"
             + "g.style.display='none';r.style.display='none';ret.href=deep;ret.style.display='block';"
             + "setTimeout(()=>{window.location.href=deep;},200);}"

@@ -94,7 +94,7 @@ const tauri = join(root, "node_modules/.bin/tauri");
 const noHome = { CARGO_ENCODED_RUSTFLAGS: `--remap-path-prefix=${homedir()}=/build` };
 run("Web app", "npm", ["run", "build:web"]);
 run("Phone files", "npx", ["cap", "sync", "android"], { cwd: "apps/mobile" });
-run("Phone app", "./gradlew", [":app:testDebugUnitTest", ":app:assembleDebug", "-q", "--console=plain"], { cwd: "apps/mobile/android" });
+run("Phone app", "./gradlew", [":app:testDebugUnitTest", ":app:assembleRelease", "-q", "--console=plain"], { cwd: "apps/mobile/android" });
 run("Phone build tools", "./gradlew", ["--stop"], { cwd: "apps/mobile/android" });
 run("Mac app", tauri, ["build", "--bundles", "app"], { cwd: "apps/desktop", extra: noHome });
 run("Windows app", tauri, [
@@ -105,7 +105,9 @@ run("Windows app", tauri, [
 const target = join(root, "apps/desktop/src-tauri/target");
 const app = join(target, "release/bundle/macos/Fennec.app");
 const exe = join(target, `x86_64-pc-windows-msvc/release/bundle/nsis/Fennec_${version}_x64-setup.exe`);
-const apk = join(root, "apps/mobile/android/app/build/outputs/apk/debug/app-debug.apk");
+const apk = join(root, "apps/mobile/android/app/build/outputs/apk/release/app-release.apk");
+const aapt = join(env.ANDROID_HOME, "build-tools", readdirSync(join(env.ANDROID_HOME, "build-tools")).sort().at(-1), "aapt2");
+if (/application-debuggable/.test(run("Check phone app", aapt, ["dump", "badging", apk]))) throw new Error("The phone app is a debug build.");
 const password = readFileSync(join(signing, "password.txt"), "utf8").trim();
 const keychain = join(signing, "fennec.keychain-db");
 run("Unlock signing key", "security", ["unlock-keychain", "-p", password, keychain]);

@@ -23,6 +23,8 @@ android {
     buildTypes {
         release {
             minifyEnabled false
+            // The certificate of every Fennec so far. Installed apps only accept updates signed with it.
+            signingConfig signingConfigs.debug
             proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
         }
     }
